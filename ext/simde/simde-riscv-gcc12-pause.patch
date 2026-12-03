@@ -1,0 +1,17 @@
+diff --git a/x86/sse2.h b/x86/sse2.h
+index 395d391..24099a8 100644
+--- a/x86/sse2.h
++++ b/x86/sse2.h
+@@ -5546,7 +5546,11 @@ simde_mm_pause (void) {
+       __asm__ __volatile ("dbar 0");
+   #elif defined(HEDLEY_GCC_VERSION)
+     #if defined(SIMDE_ARCH_RISCV32) || defined(SIMDE_ARCH_RISCV64)
+-      __builtin_riscv_pause();
++      #if defined(__GNUC__) && (__GNUC__ >= 13)
++        __builtin_riscv_pause();
++      #else
++        __asm__ __volatile__ ("nop" ::: "memory");
++      #endif
+     #else
+       __asm__ __volatile__ ("nop" ::: "memory");
+     #endif

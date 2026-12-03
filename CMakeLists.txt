@@ -1015,6 +1015,12 @@ add_library(PHY ${PHY_SRC})
 target_link_libraries(PHY PRIVATE asn1_lte_rrc_hdrs asn1_nr_rrc_hdrs)
 
 add_library(PHY_UE ${PHY_SRC_UE})
+
+# jammy gcc-12 + rv64gcv: -O3 inlining makes this file's function exceed the
+# R_RISCV_JAL range (+-1 MiB) and the link fails.  Build it lighter.
+set_source_files_properties(${OPENAIR1_DIR}/PHY/LTE_UE_TRANSPORT/dlsch_llr_computation.c
+  PROPERTIES COMPILE_OPTIONS "-O1;-fno-inline-functions;-fno-inline")
+
 target_link_libraries(PHY_UE PRIVATE asn1_lte_rrc_hdrs asn1_nr_rrc_hdrs UTIL)
 
 add_library(PHY_NR_COMMON ${PHY_NR_SRC_COMMON})

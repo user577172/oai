@@ -39,63 +39,63 @@ http_version: 2
 ### Each NF takes its local SBI interfaces and remote interfaces from here, unless it gets them using NRF discovery mechanisms
 nfs:
   amf:
-    host: 10.17.98.165
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
     n2:
-      interface_name: wlP4p1s0
+      interface_name: ens33
       port: 38412
   smf:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8081
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
     n4:
       interface_name: lo
       port: 8805
   udm:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
   udr:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
   ausf:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
   nrf:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
   pcf:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
   nssf:
-    host: 127.0.0.1
+    host: 10.19.112.132
     sbi:
       port: 8080
       api_version: v1
-      interface_name: wlP4p1s0
+      interface_name: ens33
 
 #### Common for UDR and AMF
 database:
-  host: 127.0.0.1
+  host: 10.19.112.132
   user: test
   type: mysql
   password: test
@@ -163,7 +163,7 @@ smf:
     use_local_pcc_rules: yes # Use infos from local_pcc_rules or from PCF
   # we resolve from NRF, this is just to configure usage_reporting
   upfs:
-    - host: 10.17.98.165
+    - host: 10.19.112.132
       config:
         enable_usage_reporting: no
   ue_dns:

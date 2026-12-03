@@ -904,7 +904,8 @@ void *UE_thread(void *arg)
   } else {
     //warm up the RF board
     openair0_timestamp_t tmp;
-    for (int i = 0; i < 50; i++)
+    const int warmup_rounds = IS_SOFTMODEM_RFSIM ? 1 : 50;
+    for (int i = 0; i < warmup_rounds; i++)
       readFrame(UE, &tmp, duration_rx_to_tx, compute_sync_size(UE), NULL);
   }
 
