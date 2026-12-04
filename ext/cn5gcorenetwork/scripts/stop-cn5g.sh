@@ -43,6 +43,9 @@ pkill -f "$CORE_BIN/(upf|smf|amf)" 2>/dev/null || true
 [[ "$CORE_BIN" == "$PREFIX/bin" ]] || pkill -f "$PREFIX/bin/(upf|smf|amf)" 2>/dev/null || true
 
 ip link delete tun0 2>/dev/null && echo "  tun0 已删除" || true
+if [[ "${LOCAL_RF_NETWORK:-0}" == 1 ]]; then
+  ip link delete cn5g-amf 2>/dev/null || true
+fi
 ip link delete cn5g-upf 2>/dev/null && echo "  cn5g-upf 已删除" || true
 ip link delete cn5g-gnb 2>/dev/null && echo "  cn5g-gnb 已删除" || true
 

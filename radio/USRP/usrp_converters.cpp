@@ -7,6 +7,9 @@
 #include <utility>
 #include <simde/x86/avx512.h>
 #include "usrp_converters.hpp"
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#endif
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -34,6 +37,27 @@ converter::~converter(void)
 // conversion is a no-op, so reading the raw bytes back as two int16 lanes
 // yields (imag, real) - swapped. BE wire format restores (real, imag) via the
 // per-lane byte swap alone. CHDR has no item32 packing, so neither is needed.
+#ifdef __riscv_vector
+// B2xx little-endian item32 packs each complex sample in reversed lane order.
+template <int Shift, bool Receive>
+static inline void convert_b2xx_rvv(const int16_t *src, int16_t *dst, size_t samples)
+{
+  while (samples != 0) {
+    const size_t vl = __riscv_vsetvl_e32m4(samples);
+    vint16m4_t lanes = __riscv_vle16_v_i16m4(src, vl * 2);
+    lanes = Receive ? __riscv_vsra_vx_i16m4(lanes, Shift, vl * 2)
+                    : __riscv_vsll_vx_i16m4(lanes, Shift, vl * 2);
+    vuint32m4_t pairs = __riscv_vreinterpret_v_u16m4_u32m4(__riscv_vreinterpret_v_i16m4_u16m4(lanes));
+    pairs = __riscv_vor_vv_u32m4(__riscv_vsrl_vx_u32m4(pairs, 16, vl),
+                                 __riscv_vsll_vx_u32m4(pairs, 16, vl), vl);
+    __riscv_vse16_v_i16m4(dst, __riscv_vreinterpret_v_u16m4_i16m4(__riscv_vreinterpret_v_u32m4_u16m4(pairs)), vl * 2);
+    samples -= vl;
+    src += vl * 2;
+    dst += vl * 2;
+  }
+}
+#endif
+
 template <bool SwapIQ>
 UHD_FORCE_INLINE void swap_iq_pairs(int16_t* dest, const size_t total_ints)
 {
@@ -63,6 +87,12 @@ class sc16_oai_rx_converter : public uhd::convert::converter {
       const int16_t* src = reinterpret_cast<const int16_t*>(in[chan]);
       int16_t* dest = reinterpret_cast<int16_t*>(out[chan]);
 
+#ifdef __riscv_vector
+      if (SwapIQ && !SwapBytes) {
+        convert_b2xx_rvv<Shift, true>(src, dest, num);
+        continue;
+      }
+#endif
       size_t total_ints = num * 2;
       size_t j = 0;
 
@@ -172,6 +202,12 @@ class sc16_oai_tx_converter : public uhd::convert::converter {
       const int16_t* src = reinterpret_cast<const int16_t*>(in[chan]);
       int16_t* dest = reinterpret_cast<int16_t*>(out[chan]);
 
+#ifdef __riscv_vector
+      if (SwapIQ && !SwapBytes) {
+        convert_b2xx_rvv<Shift, false>(src, dest, num);
+        continue;
+      }
+#endif
       size_t total_ints = num * 2;
       size_t j = 0;
 

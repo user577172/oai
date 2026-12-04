@@ -81,6 +81,8 @@ typedef struct {
   int num_underflows;
   int num_overflows;
   int num_seq_errors;
+  bool sparse_tx;
+  uint64_t sparse_calls, sparse_input, sparse_selected;
   int64_t tx_count;
   int64_t rx_count;
   int wait_for_first_pps;
@@ -448,6 +450,31 @@ static void trx_usrp_end(openair0_device_t *device)
   device->trx_write_init = NULL;
 }
 
+// Zero padding has no signal energy. Keep one guard block on either
+// side of the occupied region so RF burst edges are outside the waveform.
+struct tx_window {
+  int offset;
+  int size;
+};
+
+static tx_window b210_tx_window(const uint32_t *iq, int count)
+{
+  static constexpr int block = 128;
+  static const uint32_t zero[block] = {};
+  int first = 0;
+  while (count - first >= block && memcmp(iq + first, zero, sizeof(zero)) == 0)
+    first += block;
+  if (count - first < block && memcmp(iq + first, zero, (count - first) * sizeof(*iq)) == 0)
+    return {0, 0};
+
+  int end = count;
+  while (end - first >= block && memcmp(iq + end - block, zero, sizeof(zero)) == 0)
+    end -= block;
+  first = std::max(first - block, 0);
+  end = std::min(end + block, count);
+  return {first, end - first};
+}
+
 /*! \brief Called to send samples to the USRP RF target
       @param device pointer to the device structure specific to the RF hardware target
       @param timestamp The timestamp at which the first sample MUST be sent
@@ -506,6 +533,22 @@ static int trx_usrp_write(openair0_device_t *device,
      last_packet_state  = true;
     }
 
+    const int requested = nsamps;
+    int offset = 0;
+    if (s->sparse_tx && nsamps > 0) {
+      const tx_window window = b210_tx_window(static_cast<const uint32_t *>(buff[0]), nsamps);
+      offset = window.offset;
+      nsamps = window.size;
+      s->sparse_input += requested;
+      s->sparse_selected += nsamps;
+      if ((++s->sparse_calls % 32768) == 0)
+        LOG_I(HW, "B210 sparse TX: %lu/%lu IQ samples selected\n", s->sparse_selected, s->sparse_input);
+      if (!nsamps)
+        return requested;
+      timestamp += offset;
+      first_packet_state = last_packet_state = true;
+    }
+
     if (usrp_tx_thread == 0) {
       s->tx_md.has_time_spec = true;
       s->tx_md.start_of_burst = (s->tx_count == 0) ? true : first_packet_state;
@@ -521,13 +564,13 @@ static int trx_usrp_write(openair0_device_t *device,
 
         ret = (int)s->tx_stream->send(buff_ptrs, nsamps, s->tx_md);
       } else {
-        ret = (int)s->tx_stream->send(buff[0], nsamps, s->tx_md);
+        ret = (int)s->tx_stream->send(static_cast<const uint32_t *>(buff[0]) + offset, nsamps, s->tx_md);
       }
 
       if (ret != nsamps) {
         LOG_E(HW, "[xmit] tx samples %d != %d\n", ret, nsamps);
       }
-      return ret;
+      return ret == nsamps ? requested : ret;
     } else {
       pthread_mutex_lock(&write_thread->mutex_write);
 
@@ -1053,6 +1096,12 @@ extern "C" {
       LOG_I(HW,"Checking for USRP with args %s\n",openair0_cfg[0].sdr_addrs);
     }
 
+    uhd::device_addr_t selected(args);
+    if (selected.has_key("oai_sparse_tx")) {
+      s->sparse_tx = selected.cast<int>("oai_sparse_tx", 0) != 0;
+      selected.pop("oai_sparse_tx");
+      args = selected.to_string();
+    }
     uhd::device_addrs_t device_adds = uhd::device::find(args);
 
     if (device_adds.size() == 0) {
@@ -1082,7 +1131,12 @@ extern "C" {
       device->type = USRP_B200_DEV;
       usrp_master_clock = 30.72e6;
       args += boost::str(boost::format(",master_clock_rate=%f") % usrp_master_clock);
-      args += ",num_send_frames=256,num_recv_frames=256, send_frame_size=7680, recv_frame_size=7680" ;
+      uhd::device_addr_t transport(args);
+      if (!transport.has_key("num_send_frames")) transport["num_send_frames"] = "256";
+      if (!transport.has_key("num_recv_frames")) transport["num_recv_frames"] = "256";
+      if (!transport.has_key("send_frame_size")) transport["send_frame_size"] = "7680";
+      if (!transport.has_key("recv_frame_size")) transport["recv_frame_size"] = "7680";
+      args = transport.to_string();
     }
 
     if (device_adds[0].get(type_str) == "n3xx") {
@@ -1441,6 +1495,8 @@ extern "C" {
     default:
       AssertFatal(1 == 0, "Shouldn't be here\n");
   }
+  AssertFatal(!s->sparse_tx || (device->type == USRP_B200_DEV && usrp_tx_thread == 0 && openair0_cfg[0].tx_num_channels == 1),
+              "oai_sparse_tx requires a single TX channel and synchronous B2xx streaming\n");
   register_oai_converters(rxshift);
 
   // create tx & rx streamer

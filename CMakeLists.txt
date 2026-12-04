@@ -796,6 +796,14 @@ set(PHY_NRLDPC_CODINGIF
 add_library(dfts MODULE ${OPENAIR1_DIR}/PHY/TOOLS/oai_dfts.c ${OPENAIR1_DIR}/PHY/TOOLS/oai_dfts_neon.c)
 target_compile_options(dfts PRIVATE -fno-semantic-interposition)
 target_link_libraries(dfts PRIVATE m)
+option(OAI_FFTW512 "Use FFTW3f for 256- and 512-point transforms in the OAI fixed-point DFT module" OFF)
+if(OAI_FFTW512)
+  find_path(FFTW3F_INCLUDE_DIR fftw3.h REQUIRED)
+  find_library(FFTW3F_LIBRARY fftw3f REQUIRED)
+  target_include_directories(dfts PRIVATE ${FFTW3F_INCLUDE_DIR})
+  target_link_libraries(dfts PRIVATE ${FFTW3F_LIBRARY})
+  target_compile_definitions(dfts PRIVATE OAI_FFTW512)
+endif()
 
 set(PHY_SRC_COMMON
   ${OPENAIR1_DIR}/PHY/LTE_TRANSPORT/dci_tools_common.c

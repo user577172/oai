@@ -6,6 +6,9 @@
 #include "PHY/defs_nr_common.h"
 #include "modulation_UE.h"
 #include "nr_modulation.h"
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#endif
 #include "PHY/NR_UE_ESTIMATION/nr_estimation.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include <common/utils/LOG/log.h>
@@ -179,8 +182,37 @@ void apply_nr_rotation_symbol_fftshifted_RX(const int symbols_per_slot,
   const int symb_offset = (slot % slots_per_subframe) * symbols_per_slot;
   c16_t rot2 = rot[symbol + symb_offset];
   rot2.i = -rot2.i;
+#ifdef __riscv_vector
+  const size_t n = nb_rb * NR_NB_SC_PER_RB;
+  for (size_t i = 0; i < n;) {
+    size_t vl = __riscv_vsetvl_e16m2(n - i);
+    vint16m2x2_t samples = __riscv_vlseg2e16_v_i16m2x2((const int16_t *)(rxdataF + i), vl);
+    vint16m2_t re = __riscv_vget_v_i16m2x2_i16m2(samples, 0);
+    vint16m2_t im = __riscv_vget_v_i16m2x2_i16m2(samples, 1);
+    vint32m4_t r = __riscv_vwmul_vx_i32m4(re, rot2.r, vl);
+    r = __riscv_vwmacc_vx_i32m4(r, (int16_t)-rot2.i, im, vl);
+    vint32m4_t j = __riscv_vwmul_vx_i32m4(re, rot2.i, vl);
+    j = __riscv_vwmacc_vx_i32m4(j, rot2.r, im, vl);
+    // Match the two successive arithmetic shifts and saturating packs in the portable path.
+    re = __riscv_vnclip_wx_i16m2(r, 15, __RISCV_VXRM_RDN, vl);
+    im = __riscv_vnclip_wx_i16m2(j, 15, __RISCV_VXRM_RDN, vl);
+
+    vint16m2x2_t shifts = __riscv_vlseg2e16_v_i16m2x2((const int16_t *)(shift_rot + i), vl);
+    vint16m2_t sr = __riscv_vget_v_i16m2x2_i16m2(shifts, 0);
+    vint16m2_t si = __riscv_vget_v_i16m2x2_i16m2(shifts, 1);
+    r = __riscv_vwmul_vv_i32m4(re, sr, vl);
+    r = __riscv_vwmacc_vv_i32m4(r, __riscv_vneg_v_i16m2(im, vl), si, vl);
+    j = __riscv_vwmul_vv_i32m4(re, si, vl);
+    j = __riscv_vwmacc_vv_i32m4(j, im, sr, vl);
+    samples = __riscv_vset_v_i16m2_i16m2x2(samples, 0, __riscv_vnclip_wx_i16m2(r, 15, __RISCV_VXRM_RDN, vl));
+    samples = __riscv_vset_v_i16m2_i16m2x2(samples, 1, __riscv_vnclip_wx_i16m2(j, 15, __RISCV_VXRM_RDN, vl));
+    __riscv_vsseg2e16_v_i16m2x2((int16_t *)(rxdataF + i), samples, vl);
+    i += vl;
+  }
+#else
   rotate_cpx_vector(rxdataF, rot2, rxdataF, nb_rb * NR_NB_SC_PER_RB, 15);
   mult_cpx_vector(rxdataF, shift_rot, rxdataF, nb_rb * NR_NB_SC_PER_RB, 15);
+#endif
 }
 
 void nr_ofdm_demod_and_rx_rotation(c16_t **rxdata,

@@ -2695,6 +2695,14 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
     cand.beam_rsrp = UE->beam_rsrp;
     cand.beam_sinr = UE->beam_sinr;
 
+    if (cell->ul_grant_spacing_slots) {
+      const int cycle = 1024 * fs->numb_slots_frame;
+      const int elapsed = ((sched_frame - sched_ctrl->last_ul_frame) * fs->numb_slots_frame
+                           + sched_slot - sched_ctrl->last_ul_slot + cycle) % cycle;
+      if (elapsed < cell->ul_grant_spacing_slots)
+        continue;
+    }
+
     /* Check if retransmission is necessary */
     int ul_harq_pid = sched_ctrl->retrans_ul_harq.head;
     LOG_D(NR_MAC, "collect_ul_candidates: UE %04x harq_pid %d\n", UE->rnti, ul_harq_pid);
