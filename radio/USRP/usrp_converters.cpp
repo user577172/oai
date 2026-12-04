@@ -299,8 +299,64 @@ class sc16_oai_tx_converter : public uhd::convert::converter {
   }
 };
 
+// A B2xx sc8 wire word contains Q1,I1,Q0,I0 in little-endian byte order.
+// With UHD peak=0.25 these signed bytes represent four OAI Q12 units each.
+static void unpack_b210_sc8(const void *source, int16_t *dst, size_t count)
+{
+  if (!count)
+    return;
+  auto *wire = static_cast<const int8_t *>(source);
+  if (reinterpret_cast<uintptr_t>(wire) & 2) {
+    wire -= 2;
+    *dst++ = 4 * wire[1];
+    *dst++ = 4 * wire[0];
+    wire += 4;
+    --count;
+  }
+#ifdef __riscv_vector
+  const size_t capacity = std::min<size_t>(64, __riscv_vsetvlmax_e8m2());
+  while (count >= 2) {
+    size_t vl = std::min(count / 2, capacity / 4) * 4;
+    vuint8m2_t indices = __riscv_vxor_vx_u8m2(__riscv_vid_v_u8m2(vl), 3, vl);
+    vint8m2_t v = __riscv_vrgather_vv_i8m2(__riscv_vle8_v_i8m2(wire, vl), indices, vl);
+    __riscv_vse16_v_i16m4(dst, __riscv_vwmul_vx_i16m4(v, 4, vl), vl);
+    wire += vl;
+    dst += vl;
+    count -= vl / 2;
+  }
+#else
+  while (count >= 2) {
+    for (int j = 3; j >= 0; --j)
+      *dst++ = 4 * wire[j];
+    wire += 4;
+    count -= 2;
+  }
+#endif
+  if (count) {
+    dst[0] = 4 * wire[3];
+    dst[1] = 4 * wire[2];
+  }
+}
+
+class b210_sc8_rx_converter : public uhd::convert::converter {
+public:
+  void set_scalar(double) override {}
+  void operator()(const input_type& in, const output_type& out, size_t count) override
+  {
+    unpack_b210_sc8(in[0], static_cast<int16_t *>(out[0]), count);
+  }
+};
+
 void register_oai_converters(int rxshift)
 {
+  if (rxshift == 4) {
+    uhd::convert::id_type rx;
+    rx.input_format = "sc8_item32_le";
+    rx.output_format = "sc16_oai";
+    rx.num_inputs = rx.num_outputs = 1;
+    uhd::convert::register_converter(rx, [](){ return uhd::convert::converter::sptr(new b210_sc8_rx_converter); }, 100);
+  }
+
   uhd::convert::register_bytes_per_item(CPU_FORMAT_OAI, sizeof(int16_t) * 2);
 
   constexpr bool swap_le = (false != HOST_IS_BIG_ENDIAN);

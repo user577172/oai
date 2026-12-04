@@ -18,6 +18,7 @@ tx_cpu=1
 usrp_tx=1
 transport_args=""
 measurement_args=(-q)
+slot_env=()
 
 if [[ ${1:-start} == start-four-core || ${1:-start} == start-two-core ]]; then
   config="${K3_GNB_CONFIG:-$core/config/gnb-k3-four-core.conf}"
@@ -41,6 +42,21 @@ if [[ ${1:-start} == start-four-core || ${1:-start} == start-two-core ]]; then
     transport_args=",send_frame_size=7696,recv_frame_size=15376,oai_sparse_tx=1"
     measurement_args=()
   fi
+fi
+
+if [[ ${1:-start} == start-one-core ]]; then
+  config="${K3_GNB_CONFIG:-$core/config/gnb-k3-one-core.conf}"
+  cpu_properties=(--slice=oairf.slice --property=AllowedCPUs=7 --property=CPUAffinity=7)
+  pool=7
+  ru_cpu=7
+  rx_cpu=7
+  tx_cpu=7
+  helper_cpu=7
+  irq_cpu=6
+  usrp_tx=0
+  slot_env=(--setenv=OAI_B210_INLINE_L1=1 --setenv=OAI_N2_IMMEDIATE_SACK=1)
+  transport_args=",send_frame_size=7696,recv_frame_size=15376,oai_sparse_tx=1,oai_rx_sc8=1"
+  measurement_args=()
 fi
 
 irq_state="$logs/usb-irq-affinity"
@@ -97,8 +113,11 @@ spread_uhd_ru_workers() {
   done
 }
 case "${1:-start}" in
-  start|start-four-core|start-two-core)
+  start|start-four-core|start-two-core|start-one-core)
     source "$core/config/rf.env"
+    if [[ ${1:-start} == start-one-core ]]; then
+      K3_GNB_SL_AHEAD=${K3_ONE_CORE_SL_AHEAD:-16}
+    fi
     if systemctl is-active --quiet "$unit"; then
       echo "$unit is already running"
       exit 0
@@ -117,7 +136,7 @@ case "${1:-start}" in
     sudo systemd-run --collect --unit="$unit" --property=Type=exec \
       --property="StandardOutput=append:$log" --property=StandardError=inherit \
       --property=LimitMEMLOCK=infinity --property=Nice=-20 "${cpu_properties[@]}" --working-directory="$stats_dir" \
-      --setenv="LD_LIBRARY_PATH=$build" "$build/nr-softmodem" -O "$config" \
+      "${slot_env[@]}" --setenv="LD_LIBRARY_PATH=$build" "$build/nr-softmodem" -O "$config" \
       --gNBs.[0].amf_ip_address.[0].ipv4 "$AMF_IP" \
       --gNBs.[0].NETWORK_INTERFACES.GNB_IPV4_ADDRESS_FOR_NG_AMF "${GNB_N2_IP%/*}" \
       --gNBs.[0].NETWORK_INTERFACES.GNB_IPV4_ADDRESS_FOR_NGU "${GNB_N3_IP%/*}" \
@@ -151,5 +170,5 @@ case "${1:-start}" in
     fi
     restore_usb_irq
     ;;
-  *) echo "Usage: $0 [start|start-four-core|start-two-core|status|logs|stop]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [start|start-four-core|start-two-core|start-one-core|status|logs|stop]" >&2; exit 2 ;;
 esac

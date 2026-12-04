@@ -41,13 +41,14 @@
 #include "notified_fifo.h"
 #include "thread-pool.h"
 #include "time_meas.h"
+#include "executables/nr-gnb-slot.h"
 #include "utils.h"
 
 #define TICK_TO_US(ts) (ts.trials==0?0:ts.diff/ts.trials)
 #define L1STATSSTRLEN 16384
-static void rx_func(processingData_L1_t *param);
+static void rx_func(processingData_L1_t *param, bool signal_completion);
 
-static void tx_func(processingData_L1tx_t *info)
+static void tx_func(processingData_L1tx_t *info, bool inline_rx)
 {
   int frame_tx = info->frame;
   int slot_tx = info->slot;
@@ -82,16 +83,37 @@ static void tx_func(processingData_L1tx_t *info)
   // PRACH/PUCCH/PUSCH, so trigger RX chain processing
   nr_save_ul_tti_req(gNB, &sched_response.UL_tti_req);
   LOG_D(NR_PHY, "Trigger RX for %d.%d\n", frame_rx, slot_rx);
-  notifiedFIFO_elt_t *res = newNotifiedFIFO_elt(sizeof(processingData_L1_t), 0, &gNB->resp_L1, NULL);
-  processingData_L1_t *syncMsg = NotifiedFifoData(res);
-  syncMsg->gNB = gNB;
-  syncMsg->frame_rx = frame_rx;
-  syncMsg->slot_rx = slot_rx;
-  syncMsg->timestamp_tx = info->timestamp_tx;
-  res->key = slot_rx;
-  pushNotifiedFIFO(&gNB->resp_L1, res);
-
   RU_t *ru = gNB->RU_list[0];
+  // An independent timed burst is optional for this B210 configuration.
+  // Other transports may require explicit writes even for silent slots.
+  const char *args = ru->openair0_cfg.sdr_addrs;
+  const char *option = args ? strstr(args, "oai_sparse_tx=1") : NULL;
+  const bool sparse_b210 = option && (option == args || option[-1] == ',')
+                            && (option[sizeof("oai_sparse_tx=1") - 1] == ',' || option[sizeof("oai_sparse_tx=1") - 1] == 0)
+                            && ru->rfdevice.type == USRP_B200_DEV
+                            && cfg->cell_config.frame_duplex_type.value == TDD
+                            && !get_softmodem_params()->continuous_tx && !IS_SOFTMODEM_RFSIM;
+  if (inline_rx) {
+    // The RU owns this slot and runs RX immediately after its timed TX.
+  } else if (!sparse_b210 || nr_slot_select(cfg, frame_rx, slot_rx) != NR_DOWNLINK_SLOT) {
+    notifiedFIFO_elt_t *res = newNotifiedFIFO_elt(sizeof(processingData_L1_t), 0, &gNB->resp_L1, NULL);
+    processingData_L1_t *syncMsg = NotifiedFifoData(res);
+    syncMsg->gNB = gNB;
+    syncMsg->frame_rx = frame_rx;
+    syncMsg->slot_rx = slot_rx;
+    syncMsg->timestamp_tx = info->timestamp_tx;
+    res->key = slot_rx;
+    pushNotifiedFIFO(&gNB->resp_L1, res);
+  } else {
+    T(T_GNB_PHY_UL_TICK, T_INT(gNB->Mod_id), T_INT(frame_rx), T_INT(slot_rx));
+  }
+
+  // Nothing in this slot can generate IQ. The next occupied slot clears its
+  // resource grid before use and the B210 timestamps every occupied burst.
+  if (sparse_b210 && !ru->sf_extension && !gNB->common_vars.analog_bf && !gNB->prs_vars.NumPRSResources
+      && !sched_response.DL_req.dl_tti_request_body.nPDUs && !sched_response.UL_dci_req.numPdus
+      && !sched_response.TX_req.Number_of_PDUs)
+    return;
   int tx_slot_type = nr_slot_select(cfg, frame_tx, slot_tx);
   if (tx_slot_type == NR_DOWNLINK_SLOT || tx_slot_type == NR_MIXED_SLOT) {
     START_MEAS_FULL_SLOT(&info->gNB->phy_proc_tx, tx_slot_type, NR_DOWNLINK_SLOT);
@@ -125,6 +147,13 @@ static void tx_func(processingData_L1tx_t *info)
   }
 }
 
+void nr_run_inline_slot(processingData_L1tx_t *tx)
+{
+  tx_func(tx, true);
+  processingData_L1_t rx = {.gNB = tx->gNB, .frame_rx = tx->frame_rx, .slot_rx = tx->slot_rx, .timestamp_tx = tx->timestamp_tx};
+  rx_func(&rx, false);
+}
+
 void *L1_rx_thread(void *arg) 
 {
   PHY_VARS_gNB *gNB = (PHY_VARS_gNB*)arg;
@@ -136,7 +165,7 @@ void *L1_rx_thread(void *arg)
      processingData_L1_t *info = (processingData_L1_t *)NotifiedFifoData(res);
      int slot_type = nr_slot_select(&gNB->gNB_config, info->frame_rx, info->slot_rx);
      START_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT);
-     rx_func(info);
+     rx_func(info, true);
      STOP_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT);
      delNotifiedFIFO_elt(res);
   }
@@ -153,14 +182,14 @@ void *L1_tx_thread(void *arg) {
      processingData_L1tx_t *info = (processingData_L1tx_t *)NotifiedFifoData(res);
      int slot_type = nr_slot_select(&gNB->gNB_config, info->frame, info->slot);
      START_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT);
-     tx_func(info);
+     tx_func(info, false);
      STOP_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT);
      delNotifiedFIFO_elt(res);
   }
   return NULL;
 }
 
-static void rx_func(processingData_L1_t *info)
+static void rx_func(processingData_L1_t *info, bool signal_completion)
 {
   PHY_VARS_gNB *gNB = info->gNB;
   int frame_rx = info->frame_rx;
@@ -218,6 +247,8 @@ static void rx_func(processingData_L1_t *info)
     gNB->if_inst->NR_UL_indication(&UL_INFO);
     STOP_MEAS_FULL_SLOT(&gNB->ul_indication_stats, rx_slot_type, NR_UPLINK_SLOT);
 
+    if (!signal_completion)
+      return;
     // Signal the ru_thread on completion of using rxdataF in this slot
     notifiedFIFO_elt_t *res = newNotifiedFIFO_elt(sizeof(processingData_L1_t), 0, &gNB->L1_rx_out, NULL);
     processingData_L1_t *syncMsg = NotifiedFifoData(res);

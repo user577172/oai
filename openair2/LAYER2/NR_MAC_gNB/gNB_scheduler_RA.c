@@ -2173,7 +2173,7 @@ bool nr_check_Msg4_MsgB_Ack(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t
       remove_nr_list(&sched_ctrl->retrans_dl_harq, current_harq_pid);
     }
   } else {
-    LOG_I(NR_MAC, "(UE %04x) Received Nack in %s, preparing retransmission!\n", UE->rnti, ra_type_str);
+    LOG_I(NR_MAC, "(UE %04x) No confirmed ACK for %s, preparing retransmission\n", UE->rnti, ra_type_str);
     ra->ra_state = ra->ra_type == RA_4_STEP ? nrRA_Msg4 : nrRA_MsgB;
   }
   return false;

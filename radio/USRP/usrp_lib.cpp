@@ -82,6 +82,7 @@ typedef struct {
   int num_overflows;
   int num_seq_errors;
   bool sparse_tx;
+  bool b210_rx_sc8;
   uint64_t sparse_calls, sparse_input, sparse_selected;
   int64_t tx_count;
   int64_t rx_count;
@@ -1097,6 +1098,10 @@ extern "C" {
     }
 
     uhd::device_addr_t selected(args);
+    if (selected.has_key("oai_rx_sc8")) {
+      s->b210_rx_sc8 = selected.cast<int>("oai_rx_sc8", 0) != 0;
+      selected.pop("oai_rx_sc8");
+    }
     if (selected.has_key("oai_sparse_tx")) {
       s->sparse_tx = selected.cast<int>("oai_sparse_tx", 0) != 0;
       selected.pop("oai_sparse_tx");
@@ -1500,7 +1505,13 @@ extern "C" {
   register_oai_converters(rxshift);
 
   // create tx & rx streamer
-  uhd::stream_args_t stream_args_rx("sc16_oai", "sc16");
+  AssertFatal(!s->b210_rx_sc8 || (device->type == USRP_B200_DEV && openair0_cfg[0].rx_num_channels == 1),
+              "oai_rx_sc8 requires single-channel B2xx RX\n");
+  uhd::stream_args_t stream_args_rx("sc16_oai", s->b210_rx_sc8 ? "sc8" : "sc16");
+  if (s->b210_rx_sc8) {
+    stream_args_rx.args["peak"] = "0.25";
+    LOG_I(HW, "B210 RX wire format sc8, peak 0.25\n");
+  }
   for (int i = 0; i<openair0_cfg[0].rx_num_channels; i++) {
     LOG_I(HW,"setting rx channel %d\n",i+choffset);
     stream_args_rx.channels.push_back(i+choffset);
