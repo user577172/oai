@@ -951,6 +951,11 @@ void handle_nr_uci_pucch_0_1(module_id_t mod_id, int cell_id, frame_t frame, slo
       LOG_D(NR_MAC,"%4d.%2d bit %d pid %d ack/nack %d\n",frame, slot, harq_bit,pid,harq_value);
       nr_mac_update_pdcch_closed_loop_adjust(sched_ctrl, harq_confidence != 0);
       bool success = harq_value == 0 && harq_confidence == 0;
+      if (is_ra) {
+        LOG_I(NR_MAC, "RA PUCCH %d.%d RNTI %04x HARQ pid %d round %d feedback %s raw %u confidence %u UL_CQI %u RSSI %u\n",
+              frame, slot, UE->rnti, pid, harq->round, harq_confidence ? "unreliable" : (harq_value ? "NACK" : "ACK"),
+              harq_value, harq_confidence, uci_01->ul_cqi, uci_01->rssi);
+      }
       // TCI state switch occurs at the first slot that is after slot n_+ T_HARQ + 3N_sf_slot (8.10.3 of 38.133)
       if (success && harq->start_tci_timer) {
         int slots = 3 * cell->frame_structure.numb_slots_frame / 10;

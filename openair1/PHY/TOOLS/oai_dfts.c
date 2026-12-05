@@ -10,6 +10,13 @@
 #include <math.h>
 #include <stddef.h>
 #include <complex.h>
+#ifdef OAI_FFTW512
+#define FFTW_NO_Complex
+#include <fftw3.h>
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#endif
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #else
@@ -900,6 +907,73 @@ static int ensure_sr_twiddles_for_size(int N, dft_dir_t dir)
   return 1;
 }
 
+#ifdef OAI_FFTW512
+static fftwf_plan fftw_forward[2], fftw_inverse[2];
+
+static void prepare_fftw_plans(void)
+{
+  fftwf_complex input[512] __attribute__((aligned(64)));
+  fftwf_complex output[512] __attribute__((aligned(64)));
+  for (int index = 0; index < 2; ++index) {
+    int n = 256 << index;
+    fftw_forward[index] = fftwf_plan_dft_1d(n, input, output, FFTW_FORWARD, FFTW_MEASURE);
+    fftw_inverse[index] = fftwf_plan_dft_1d(n, input, output, FFTW_BACKWARD, FFTW_MEASURE);
+    AssertFatal(fftw_forward[index] && fftw_inverse[index], "Failed to initialize %d-point FFTW plans\n", n);
+  }
+}
+
+__attribute__((destructor)) static void release_fftw_plans(void)
+{
+  for (int i = 0; i < 2; ++i) {
+    fftwf_destroy_plan(fftw_forward[i]);
+    fftwf_destroy_plan(fftw_inverse[i]);
+  }
+}
+
+static void transform_fftw(const c16_t *src, c16_t *dst, int n, dft_dir_t dir)
+{
+  static const c16_t zero[512];
+  if (dir == DFT_DIR_INVERSE && memcmp(src, zero, n * sizeof(*src)) == 0) {
+    memset(dst, 0, n * sizeof(*dst));
+    return;
+  }
+  fftwf_complex input[512] __attribute__((aligned(64)));
+  fftwf_complex output[512] __attribute__((aligned(64)));
+  int index = n == 512;
+  static const float scales[] = {0.0625f, 0.04419417382415922f};
+  const float unitary_scale = scales[index];
+#ifdef __riscv_vector
+  for (size_t i = 0; i < 2u * n;) {
+    size_t vl = __riscv_vsetvl_e16m2(2u * n - i);
+    vint16m2_t iq = __riscv_vle16_v_i16m2((const int16_t *)src + i, vl);
+    __riscv_vse32_v_f32m4((float *)input + i, __riscv_vfwcvt_f_x_v_f32m4(iq, vl), vl);
+    i += vl;
+  }
+#else
+  for (int i = 0; i < n; i++) {
+    input[i][0] = src[i].r;
+    input[i][1] = src[i].i;
+  }
+#endif
+  fftwf_execute_dft(dir == DFT_DIR_FORWARD ? fftw_forward[index] : fftw_inverse[index], input, output);
+#ifdef __riscv_vector
+  // Narrow with the active FP rounding mode and signed saturation.
+  for (size_t i = 0; i < 2u * n;) {
+    size_t vl = __riscv_vsetvl_e16m2(2u * n - i);
+    vfloat32m4_t values = __riscv_vle32_v_f32m4((const float *)output + i, vl);
+    values = __riscv_vfmul_vf_f32m4(values, unitary_scale, vl);
+    __riscv_vse16_v_i16m2((int16_t *)dst + i, __riscv_vfncvt_x_f_w_i16m2(values, vl), vl);
+    i += vl;
+  }
+#else
+  for (int i = 0; i < n; i++) {
+    dst[i].r = (int16_t)lrintf(fminf(32767.0f, fmaxf(-32768.0f, output[i][0] * unitary_scale)));
+    dst[i].i = (int16_t)lrintf(fminf(32767.0f, fmaxf(-32768.0f, output[i][1] * unitary_scale)));
+  }
+#endif
+}
+#endif
+
 static void dft_c16_init_impl(void)
 {
   AssertFatal(twiddle_table_get(64) != NULL, "Failed to initialize DFT64 twiddles\n");
@@ -919,6 +993,9 @@ static void dft_c16_init_impl(void)
 __attribute__((constructor)) static void dft_c16_library_init(void)
 {
   dft_c16_init_impl();
+#ifdef OAI_FFTW512
+  prepare_fftw_plans();
+#endif
 }
 
 //=====================================================================================
@@ -3095,6 +3172,12 @@ static void dft_mixed_radix_c16_scaled_strided(const c16_t *src, int stride, c16
 
 static void dft_mixed_radix_c16_scaled(const c16_t *src, c16_t *dst, int N, dft_dir_t dir)
 {
+#ifdef OAI_FFTW512
+  if (N == 256 || N == 512) {
+    transform_fftw(src, dst, N, dir);
+    return;
+  }
+#endif
   if (is_power_of_two_int(N) && N >= 256) {
     dft_split_radix_pure_simd((c16_t *)src, dst, N, dir);
     return;

@@ -7,6 +7,9 @@
 #include <utility>
 #include <simde/x86/avx512.h>
 #include "usrp_converters.hpp"
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#endif
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -34,6 +37,27 @@ converter::~converter(void)
 // conversion is a no-op, so reading the raw bytes back as two int16 lanes
 // yields (imag, real) - swapped. BE wire format restores (real, imag) via the
 // per-lane byte swap alone. CHDR has no item32 packing, so neither is needed.
+#ifdef __riscv_vector
+// B2xx little-endian item32 packs each complex sample in reversed lane order.
+template <int Shift, bool Receive>
+static inline void convert_b2xx_rvv(const int16_t *src, int16_t *dst, size_t samples)
+{
+  while (samples != 0) {
+    const size_t vl = __riscv_vsetvl_e32m4(samples);
+    vint16m4_t lanes = __riscv_vle16_v_i16m4(src, vl * 2);
+    lanes = Receive ? __riscv_vsra_vx_i16m4(lanes, Shift, vl * 2)
+                    : __riscv_vsll_vx_i16m4(lanes, Shift, vl * 2);
+    vuint32m4_t pairs = __riscv_vreinterpret_v_u16m4_u32m4(__riscv_vreinterpret_v_i16m4_u16m4(lanes));
+    pairs = __riscv_vor_vv_u32m4(__riscv_vsrl_vx_u32m4(pairs, 16, vl),
+                                 __riscv_vsll_vx_u32m4(pairs, 16, vl), vl);
+    __riscv_vse16_v_i16m4(dst, __riscv_vreinterpret_v_u16m4_i16m4(__riscv_vreinterpret_v_u32m4_u16m4(pairs)), vl * 2);
+    samples -= vl;
+    src += vl * 2;
+    dst += vl * 2;
+  }
+}
+#endif
+
 template <bool SwapIQ>
 UHD_FORCE_INLINE void swap_iq_pairs(int16_t* dest, const size_t total_ints)
 {
@@ -63,6 +87,12 @@ class sc16_oai_rx_converter : public uhd::convert::converter {
       const int16_t* src = reinterpret_cast<const int16_t*>(in[chan]);
       int16_t* dest = reinterpret_cast<int16_t*>(out[chan]);
 
+#ifdef __riscv_vector
+      if (SwapIQ && !SwapBytes) {
+        convert_b2xx_rvv<Shift, true>(src, dest, num);
+        continue;
+      }
+#endif
       size_t total_ints = num * 2;
       size_t j = 0;
 
@@ -172,6 +202,12 @@ class sc16_oai_tx_converter : public uhd::convert::converter {
       const int16_t* src = reinterpret_cast<const int16_t*>(in[chan]);
       int16_t* dest = reinterpret_cast<int16_t*>(out[chan]);
 
+#ifdef __riscv_vector
+      if (SwapIQ && !SwapBytes) {
+        convert_b2xx_rvv<Shift, false>(src, dest, num);
+        continue;
+      }
+#endif
       size_t total_ints = num * 2;
       size_t j = 0;
 
@@ -263,8 +299,64 @@ class sc16_oai_tx_converter : public uhd::convert::converter {
   }
 };
 
+// A B2xx sc8 wire word contains Q1,I1,Q0,I0 in little-endian byte order.
+// With UHD peak=0.25 these signed bytes represent four OAI Q12 units each.
+static void unpack_b210_sc8(const void *source, int16_t *dst, size_t count)
+{
+  if (!count)
+    return;
+  auto *wire = static_cast<const int8_t *>(source);
+  if (reinterpret_cast<uintptr_t>(wire) & 2) {
+    wire -= 2;
+    *dst++ = 4 * wire[1];
+    *dst++ = 4 * wire[0];
+    wire += 4;
+    --count;
+  }
+#ifdef __riscv_vector
+  const size_t capacity = std::min<size_t>(64, __riscv_vsetvlmax_e8m2());
+  while (count >= 2) {
+    size_t vl = std::min(count / 2, capacity / 4) * 4;
+    vuint8m2_t indices = __riscv_vxor_vx_u8m2(__riscv_vid_v_u8m2(vl), 3, vl);
+    vint8m2_t v = __riscv_vrgather_vv_i8m2(__riscv_vle8_v_i8m2(wire, vl), indices, vl);
+    __riscv_vse16_v_i16m4(dst, __riscv_vwmul_vx_i16m4(v, 4, vl), vl);
+    wire += vl;
+    dst += vl;
+    count -= vl / 2;
+  }
+#else
+  while (count >= 2) {
+    for (int j = 3; j >= 0; --j)
+      *dst++ = 4 * wire[j];
+    wire += 4;
+    count -= 2;
+  }
+#endif
+  if (count) {
+    dst[0] = 4 * wire[3];
+    dst[1] = 4 * wire[2];
+  }
+}
+
+class b210_sc8_rx_converter : public uhd::convert::converter {
+public:
+  void set_scalar(double) override {}
+  void operator()(const input_type& in, const output_type& out, size_t count) override
+  {
+    unpack_b210_sc8(in[0], static_cast<int16_t *>(out[0]), count);
+  }
+};
+
 void register_oai_converters(int rxshift)
 {
+  if (rxshift == 4) {
+    uhd::convert::id_type rx;
+    rx.input_format = "sc8_item32_le";
+    rx.output_format = "sc16_oai";
+    rx.num_inputs = rx.num_outputs = 1;
+    uhd::convert::register_converter(rx, [](){ return uhd::convert::converter::sptr(new b210_sc8_rx_converter); }, 100);
+  }
+
   uhd::convert::register_bytes_per_item(CPU_FORMAT_OAI, sizeof(int16_t) * 2);
 
   constexpr bool swap_le = (false != HOST_IS_BIG_ENDIAN);

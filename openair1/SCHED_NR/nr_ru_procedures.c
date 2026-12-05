@@ -231,7 +231,10 @@ void nr_feptx_tp(RU_t *ru, int frame_tx, int slot)
         (ru->half_slot_parallelization > 0) ? ru->nr_frame_parms->symbols_per_slot >> 1 : ru->nr_frame_parms->symbols_per_slot;
 
     task_t t = {.func = nr_feptx, .args = feptx_cmd};
-    pushTpool(ru->threadPool, t);
+    if (sz == 1)
+      t.func(t.args);
+    else
+      pushTpool(ru->threadPool, t);
     nbfeptx++;
     if (ru->half_slot_parallelization > 0) {
       feptx_cmd_t *feptx_cmd = &arr[nbfeptx];
@@ -304,7 +307,10 @@ void nr_fep_tp(RU_t *ru, int slot)
       feprx_cmd->sample_offet = ru->N_TA_offset;
 
       task_t t = {.func = nr_fep, .args = feprx_cmd};
-      pushTpool(ru->threadPool, t);
+      if (sz == 1)
+        t.func(t.args);
+      else
+        pushTpool(ru->threadPool, t);
       nbfeprx++;
     }
   }

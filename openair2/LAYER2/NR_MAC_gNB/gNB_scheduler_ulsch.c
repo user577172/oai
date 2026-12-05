@@ -864,7 +864,7 @@ static void nr_rx_ra_sdu(gNB_MAC_INST *mac,
       // The UE identified by C-RNTI no longer exists at the gNB
       // Let's abort the current RA, so the UE will trigger a new RA later but using RRCSetupRequest instead. A better
       // solution may be implemented
-      LOG_W(NR_MAC, "No UE found with C-RNTI %04x, ignoring Msg3 to have UE come back with new RA attempt\n", UE->rnti);
+      LOG_W(NR_MAC, "Msg3 on TC-RNTI %04x references unknown C-RNTI %04x, releasing temporary RA context\n", rnti, crnti);
       nr_release_ra_UE(mac, rnti);
       return;
     }
@@ -2694,6 +2694,14 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
     cand.cqi = cqi;
     cand.beam_rsrp = UE->beam_rsrp;
     cand.beam_sinr = UE->beam_sinr;
+
+    if (cell->ul_grant_spacing_slots) {
+      const int cycle = 1024 * fs->numb_slots_frame;
+      const int elapsed = ((sched_frame - sched_ctrl->last_ul_frame) * fs->numb_slots_frame
+                           + sched_slot - sched_ctrl->last_ul_slot + cycle) % cycle;
+      if (elapsed < cell->ul_grant_spacing_slots)
+        continue;
+    }
 
     /* Check if retransmission is necessary */
     int ul_harq_pid = sched_ctrl->retrans_ul_harq.head;

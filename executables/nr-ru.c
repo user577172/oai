@@ -46,6 +46,7 @@ static int DEFRUTPCORES[] = {-1,-1,-1,-1};
 #include "nfapi_interface.h"
 #include <nfapi/oai_integration/vendor_ext.h>
 #include "executables/nr-softmodem-common.h"
+#include "executables/nr-gnb-slot.h"
 
 static void NRRCconfig_RU(configmodule_interface_t *cfg);
 
@@ -675,6 +676,13 @@ void *ru_thread(void *param)
     }
   }
 
+  const char *inline_option = getenv("OAI_B210_INLINE_L1");
+  const bool inline_l1 = inline_option && strcmp(inline_option, "1") == 0;
+  if (inline_l1) {
+    AssertFatal(ru->rfdevice.type == USRP_B200_DEV && !IS_SOFTMODEM_RFSIM && !usrp_tx_thread && ru->num_gNB == 1,
+                "Inline L1 requires one local B2xx gNB and synchronous TX\n");
+    LOG_I(PHY, "B210 inline L1 active on CPU %d\n", sched_getcpu());
+  }
   // This is a forever while loop, it loops over subframes which are scheduled by incoming samples from HW devices
   struct timespec slot_start;
   clock_gettime(CLOCK_MONOTONIC, &slot_start);
@@ -736,7 +744,7 @@ void *ru_thread(void *param)
     // do RX front-end processing (frequency-shift, dft) if needed
     int slot_type = nr_slot_select(&ru->config, proc->frame_rx, proc->tti_rx);
     if (slot_type == NR_UPLINK_SLOT || slot_type == NR_MIXED_SLOT) {
-      if (!wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, proc->frame_rx, proc->tti_rx))
+      if (!inline_l1 && !wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, proc->frame_rx, proc->tti_rx))
         break; // nothing to wait for: we have to stop
       if (ru->feprx) {
         ru->feprx(ru,proc->tti_rx);
@@ -766,16 +774,20 @@ void *ru_thread(void *param)
       } // end if (ru->feprx)
     } // end if (slot_type == NR_UPLINK_SLOT || slot_type == NR_MIXED_SLOT) {
 
-    notifiedFIFO_elt_t *resTx = newNotifiedFIFO_elt(sizeof(processingData_L1tx_t), 0, &gNB->L1_tx_out, NULL);
-    resTx->key = proc->tti_tx;
-    processingData_L1tx_t *syncMsgTx = NotifiedFifoData(resTx);
-    *syncMsgTx = (processingData_L1tx_t){.gNB = gNB,
+    processingData_L1tx_t tick = {.gNB = gNB,
                                          .frame = proc->frame_tx,
                                          .slot = proc->tti_tx,
                                          .frame_rx = proc->frame_rx,
                                          .slot_rx = proc->tti_rx,
                                          .timestamp_tx = proc->timestamp_tx};
-    pushNotifiedFIFO(&gNB->L1_tx_out, resTx);
+    if (inline_l1) {
+      nr_run_inline_slot(&tick);
+    } else {
+      notifiedFIFO_elt_t *resTx = newNotifiedFIFO_elt(sizeof(tick), 0, &gNB->L1_tx_out, NULL);
+      resTx->key = proc->tti_tx;
+      *(processingData_L1tx_t *)NotifiedFifoData(resTx) = tick;
+      pushNotifiedFIFO(&gNB->L1_tx_out, resTx);
+    }
   }
 
   ru_thread_status = 0;

@@ -394,7 +394,7 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
                   dmrs_info.N_PRB_DMRS * dmrs_info.num_dmrs_symb,
                   cand->pending_bytes,
                   min_rb,
-                  max_rbSize,
+                  params->cell->ul_grant_max_prb ? min(max_rbSize, params->cell->ul_grant_max_prb) : max_rbSize,
                   &tb_size,
                   want);
     if (n < n_remain_ue) {

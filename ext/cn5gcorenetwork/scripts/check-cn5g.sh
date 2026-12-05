@@ -10,6 +10,7 @@ STATE_DIR="$PREFIX"
 MYSQL="$OAI_ROOT/ext/mysql"
 # shellcheck disable=SC1091
 source "$CONFIG_DIR/runtime.env" 2>/dev/null || true
+LOG_DIR="${LOG_DIR:-$STATE_DIR/logs}"
 
 failed=0
 ok() { printf '  [ok]   %s\n' "$*"; }
@@ -52,15 +53,15 @@ for name in upf smf amf; do
   if [[ -s "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
     ok "$name 运行中（PID $(cat "$pidfile")）"
   else
-    bad "$name 未运行（日志 $STATE_DIR/logs/$name.log）"
+    bad "$name 未运行（日志 $LOG_DIR/$name.log）"
   fi
 done
 
 echo "== 接口与协议 =="
-if grep -q 'N4 ASSOCIATION SETUP RESPONSE' "$STATE_DIR/logs/smf.log" 2>/dev/null; then
+if grep -q 'N4 ASSOCIATION SETUP RESPONSE' "$LOG_DIR/smf.log" 2>/dev/null; then
   ok "N4/PFCP 已与 UPF 关联"
 else
-  bad "N4 未关联（看 $STATE_DIR/logs/smf.log 与 upf.log）"
+  bad "N4 未关联（看 $LOG_DIR/smf.log 与 upf.log）"
 fi
 if ss -lnp --sctp 2>/dev/null | grep -q ':38412'; then
   ok "N2/SCTP 38412 监听中"

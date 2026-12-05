@@ -1773,6 +1773,10 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg, nr_cell_sched_t **out_cel
               new_min);
        cell->min_grant_prb = new_min;
       }
+      cell->ul_grant_spacing_slots = *gpd(params, np, MACRLC_UL_GRANT_SPACING)->u16ptr;
+      cell->ul_grant_max_prb = *gpd(params, np, MACRLC_UL_GRANT_CAP)->u16ptr;
+      AssertFatal(!cell->ul_grant_max_prb || cell->ul_grant_max_prb >= cell->min_grant_prb,
+                  "ul_grant_max_prb must allow at least min_grant_prb PRBs\n");
       cell->identity_pm = *gpd(params, np, MACRLC_IDENTITY_PM)->u8ptr;
       // PRB Blacklist
       uint16_t prbbl[MAX_BWP_SIZE] = {0};
