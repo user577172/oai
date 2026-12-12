@@ -128,7 +128,12 @@ void schedule_nr_mib(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, nfapi_
   dl_req = &DL_req->dl_tti_request_body;
 
   // get MIB every 8 frames
-  if(((slotP == 0) && (frameP & 7) == 0) ||
+  static int timed_bcch = -1;
+  if (timed_bcch < 0) {
+    const char *mode = getenv("OAI_B210_BCCH");
+    timed_bcch = mode && strcmp(mode, "1") == 0;
+  }
+  if (((slotP == 0) && (((frameP & 7) == 0) || timed_bcch)) ||
      cell->first_MIB) {
     int mib_sdu_length = encode_mib(cc->mib, frameP, cc->MIB_pdu, sizeof(cc->MIB_pdu));
 

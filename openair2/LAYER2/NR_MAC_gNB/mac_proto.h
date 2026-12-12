@@ -183,6 +183,7 @@ nfapi_nr_dl_dci_pdu_t *prepare_dci_pdu(nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_
                                        int beam_index,
                                        int rnti);
 
+void nr_expire_dl_feedback_before(frame_t frame, slot_t slot, NR_UE_info_t *UE, int harq_round_max);
 void nr_schedule_pucch(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t frameP, slot_t slotP);
 
 void nr_srs_ri_computation(const nfapi_nr_srs_normalized_channel_iq_matrix_t *nr_srs_normalized_channel_iq_matrix,
@@ -199,6 +200,7 @@ void nr_csi_meas_reporting(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t fra
 
 void nr_measgap_scheduling(gNB_MAC_INST *nr_mac, const nr_cell_sched_t *cell, frame_t frame, sub_frame_t slot);
 
+int nr_short_msg4_feedback_floor(int configured);
 int nr_acknack_scheduling(nr_cell_sched_t *cell,
                           NR_UE_info_t *UE,
                           frame_t frameP,
@@ -314,6 +316,7 @@ void remove_front_nr_list(NR_list_t *listP);
 void nr_release_ra_UE(gNB_MAC_INST *mac, rnti_t rnti);
 NR_UE_info_t * find_nr_UE(NR_UEs_t* UEs, rnti_t rntiP);
 NR_UE_info_t *find_ra_UE(NR_UEs_t *UEs, rnti_t rntiP);
+void nr_b210_ack_initial_setup(nr_cell_sched_t *cell, NR_UE_info_t *UE);
 void configure_UE_BWP(nr_cell_sched_t *cell,
                       NR_ServingCellConfigCommon_t *scc,
                       NR_UE_info_t *UE,
@@ -532,6 +535,7 @@ periodic_ue_sched_t create_period_structure(nr_cell_sched_t *cell, nr_periodic_c
 long get_lcid_from_drbid(int drb_id);
 long get_lcid_from_srbid(int srb_id);
 
+void nr_b210_prepare_initial_template(gNB_MAC_INST *mac, nr_cell_sched_t *cell);
 bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR_UE_info_t *UE);
 void send_initial_ul_rrc_message(int rnti, const uint8_t *sdu, sdu_size_t sdu_len, void *data);
 

@@ -24,6 +24,19 @@ static void nr_fill_nfapi_pucch(nr_cell_sched_t *cell, frame_t frame, slot_t slo
                                     cell->frame_structure.numb_slots_frame,
                                     cell->UL_tti_req_ahead_size);
   nfapi_nr_ul_tti_request_t *future_ul_tti_req = &cell->UL_tti_req_ahead[index];
+  extern int64_t nr_b210_feedback_tick(int, int, unsigned) __attribute__((weak));
+  if (future_ul_tti_req->SFN != pucch->frame && future_ul_tti_req->Slot == pucch->ul_slot &&
+      frame == pucch->frame && slot == pucch->ul_slot && nr_b210_feedback_tick &&
+      nr_b210_feedback_tick(frame, slot, UE->rnti)) {
+    const int age = (frame - future_ul_tti_req->SFN + 1024) % 1024;
+    if (age > 0 && age < 512) {
+      LOG_I(NR_MAC,"MSG4_PUCCH_SLOT rnti=%04x old=%d.%d rx=%d.%d stale_pdus=%d\n",
+            UE->rnti,future_ul_tti_req->SFN,future_ul_tti_req->Slot,frame,slot,future_ul_tti_req->n_pdus);
+      future_ul_tti_req->SFN = frame;
+      future_ul_tti_req->n_pdus = future_ul_tti_req->n_ulsch = 0;
+      future_ul_tti_req->n_ulcch = future_ul_tti_req->n_group = 0;
+    }
+  }
   if (future_ul_tti_req->SFN != pucch->frame || future_ul_tti_req->Slot != pucch->ul_slot)
     LOG_W(NR_MAC,
           "Current %d.%d : future UL_tti_req's frame.slot %4d.%2d does not match PUCCH %4d.%2d\n",
@@ -856,18 +869,12 @@ static void extract_pucch_csi_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
     beam_switching_procedure(nrmac, cell, UE, new_bf_index);
 }
 
-static NR_UE_harq_t *find_harq(frame_t frame, slot_t slot, NR_UE_info_t * UE, int harq_round_max)
+void nr_expire_dl_feedback_before(frame_t frame, slot_t slot, NR_UE_info_t *UE, int harq_round_max)
 {
-  /* In case of realtime problems: we can only identify a HARQ process by
-   * timing. If the HARQ process's feedback_frame/feedback_slot is not the one we
-   * expected, we assume that processing has been aborted and we need to
-   * skip this HARQ process, which is what happens in the loop below.
-   * Similarly, we might be "in advance", in which case we need to skip
-   * this result. */
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   int8_t pid = sched_ctrl->feedback_dl_harq.head;
   if (pid < 0)
-    return NULL;
+    return;
   NR_UE_harq_t *harq = &sched_ctrl->harq_processes[pid];
   /* old feedbacks we missed: mark for retransmission */
   while ((harq->feedback_frame - frame + 1024 ) % 1024 > 512 // harq->feedback_frame < frame, distance of 512 is boundary to decide if feedback_frame is in the past or future
@@ -884,9 +891,25 @@ static NR_UE_harq_t *find_harq(frame_t frame, slot_t slot, NR_UE_info_t * UE, in
     handle_dl_harq(NULL, UE, pid, false, harq_round_max);
     pid = sched_ctrl->feedback_dl_harq.head;
     if (pid < 0)
-      return NULL;
+      return;
     harq = &sched_ctrl->harq_processes[pid];
   }
+}
+
+static NR_UE_harq_t *find_harq(frame_t frame, slot_t slot, NR_UE_info_t * UE, int harq_round_max)
+{
+  /* In case of realtime problems: we can only identify a HARQ process by
+   * timing. If the HARQ process's feedback_frame/feedback_slot is not the one we
+   * expected, we assume that processing has been aborted and we need to
+   * skip this HARQ process, which is what happens in the loop below.
+   * Similarly, we might be "in advance", in which case we need to skip
+   * this result. */
+  nr_expire_dl_feedback_before(frame, slot, UE, harq_round_max);
+  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  int8_t pid = sched_ctrl->feedback_dl_harq.head;
+  if (pid < 0)
+    return NULL;
+  NR_UE_harq_t *harq = &sched_ctrl->harq_processes[pid];
   /* feedbacks that we wait for in the future: don't do anything */
   if ((frame - harq->feedback_frame + 1024 ) % 1024 > 512 // harq->feedback_frame > frame, distance of 512 is boundary to decide if feedback_frame is in the past or future
       || (harq->feedback_frame == frame && harq->feedback_slot > slot)) {
@@ -951,6 +974,9 @@ void handle_nr_uci_pucch_0_1(module_id_t mod_id, int cell_id, frame_t frame, slo
       LOG_D(NR_MAC,"%4d.%2d bit %d pid %d ack/nack %d\n",frame, slot, harq_bit,pid,harq_value);
       nr_mac_update_pdcch_closed_loop_adjust(sched_ctrl, harq_confidence != 0);
       bool success = harq_value == 0 && harq_confidence == 0;
+      if (!is_ra && UE->b210_setup_state != B210_SETUP_IDLE)
+        LOG_I(NR_MAC,"CONNECTED_HARQ rx=%d.%d rnti=%04x pid=%d round=%d value=%u confidence=%u cqi=%u\n",
+              frame,slot,UE->rnti,pid,harq->round,harq_value,harq_confidence,uci_01->ul_cqi);
       if (is_ra) {
         LOG_I(NR_MAC, "RA PUCCH %d.%d RNTI %04x HARQ pid %d round %d feedback %s raw %u confidence %u UL_CQI %u RSSI %u\n",
               frame, slot, UE->rnti, pid, harq->round, harq_confidence ? "unreliable" : (harq_value ? "NACK" : "ACK"),
@@ -1200,7 +1226,8 @@ int nr_acknack_scheduling(nr_cell_sched_t *cell,
    * called often, don't try to lock every time */
   const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
   const int NTN_gNB_Koffset = get_NTN_Koffset(scc);
-  const int minfbtime = cell->radio_config.minRXTXTIME + NTN_gNB_Koffset;
+  const bool short_msg4 = is_common && UE->ra && UE->ra->b210_msg4_identity_only && cell->frame_structure.numb_slots_frame==20;
+  const int minfbtime = (short_msg4 ? nr_short_msg4_feedback_floor(cell->radio_config.minRXTXTIME) : cell->radio_config.minRXTXTIME) + NTN_gNB_Koffset;
   const NR_UE_UL_BWP_t *ul_bwp = &UE->current_UL_BWP;
   const frame_structure_t *fs = &cell->frame_structure;
   const int n_slots_frame = fs->numb_slots_frame;

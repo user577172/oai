@@ -6,6 +6,7 @@
  * \brief primitives used by gNB for BCH, RACH, ULSCH, DLSCH scheduling
  */
 
+#include "common/utils/b210_ra_time.h"
 #include "nfapi_nr_interface_scf.h"
 #include <softmodem-common.h>
 #include "assertions.h"
@@ -2716,6 +2717,8 @@ static int set_periodic_info(NR_UE_info_t *UE, int ue_offset, periodic_ue_sched_
 
 void delete_nr_ue_data(gNB_MAC_INST *mac, NR_UE_info_t *UE)
 {
+  extern void nr_b210_connected_end(unsigned) __attribute__((weak));
+  if (nr_b210_connected_end) nr_b210_connected_end(UE->rnti);
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->CellGroup);
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->reconfigCellGroup);
   ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, UE->capability);
@@ -2986,7 +2989,7 @@ void configure_UE_BWP(nr_cell_sched_t *cell,
                       int dl_bwp_switch,
                       int ul_bwp_switch)
 {
-  NR_CellGroupConfig_t *CellGroup = UE->CellGroup;
+  NR_CellGroupConfig_t *CellGroup = UE->b210_setup_state == B210_SETUP_COMMON ? NULL : UE->CellGroup;
   NR_UE_ServingCell_Info_t *sc_info = &UE->sc_info;
   NR_UE_DL_BWP_t *DL_BWP = &UE->current_DL_BWP;
   NR_UE_UL_BWP_t *UL_BWP = &UE->current_UL_BWP;
@@ -3327,6 +3330,17 @@ NR_UE_info_t *remove_UE_from_list(int list_size, NR_UE_info_t *list[list_size], 
 
 /** @brief Transitions a UE from access list to connected list (i.e., the RA
  * list to the "normal" UE context list. */
+/* The identity-only Msg4 does not carry the dedicated cell group. Apply it
+ * only after a real ACK of the SRB0 transport block or a decoded SRB1 SDU. */
+void nr_b210_ack_initial_setup(nr_cell_sched_t *cell, NR_UE_info_t *UE)
+{
+  if (UE->b210_setup_state != B210_SETUP_COMMON) return;
+  UE->b210_setup_state = B210_SETUP_AWAIT_SRB1;
+  configure_UE_BWP(cell, cell->common_channels.ServingCellConfigCommon, UE, false,
+                   NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
+  LOG_I(NR_MAC, "CONNECTED_SETUP_APPLIED rnti=%04x\n", UE->rnti);
+}
+
 bool transition_ra_connected_nr_ue(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE)
 {
   NR_UEs_t *UE_info = &nr_mac->UE_info;
@@ -4189,6 +4203,46 @@ int beam_selection_procedures(nr_cell_sched_t *cell, NR_UE_info_t *UE)
   return -1;  // no beam change now in case of TCI
 }
 
+/* This profile uses UID 0, the ordinary UE configuration and SSB 0. Other
+ * UIDs, beams and RedCap UEs use normal construction. Each UE owns its tree. */
+void nr_b210_prepare_initial_template(gNB_MAC_INST *mac, nr_cell_sched_t *cell)
+{
+  if (cell->b210_initial.attempted) {
+    extern bool nr_b210_prach_only(void) __attribute__((weak));
+    if (cell->b210_initial.encoded_len > 0 && !cell->b210_initial.prepared &&
+        getenv("OAI_B210_MSG4_AIR") && nr_b210_prach_only && nr_b210_prach_only()) {
+      NR_CellGroupConfig_t *next = NULL;
+      asn_dec_rval_t r = uper_decode_complete(NULL, &asn_DEF_NR_CellGroupConfig, (void **)&next,
+                                             cell->b210_initial.encoded, cell->b210_initial.encoded_len);
+      if (r.code == RC_OK)
+        cell->b210_initial.prepared = next;
+      else
+        ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, next);
+    }
+    return;
+  }
+  cell->b210_initial.attempted = true;
+  if (!getenv("OAI_B210_MSG4_PREWARM"))
+    return;
+  const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+  if (!(get_ssb_bitmap(scc) & (UINT64_C(1) << 63)))
+    return;
+  int64_t begin = b210_ra_clock(CLOCK_MONOTONIC);
+  NR_CellGroupConfig_t *cfg = get_initial_cellGroupConfig(0, false, scc, cell, &mac->rlc_config, 0);
+  if (!cfg)
+    return;
+  int64_t built = b210_ra_clock(CLOCK_MONOTONIC);
+  int len = encode_cellGroupConfig(cfg, cell->b210_initial.encoded, sizeof(cell->b210_initial.encoded));
+  if (len > 0 && len <= sizeof(cell->b210_initial.encoded)) {
+    cell->b210_initial.encoded_len = len;
+    cell->b210_initial.prepared = cfg;
+  } else {
+    ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cfg);
+  }
+  LOG_I(NR_MAC, "MSG4_PREWARM uid=0 ssb=0 build_us=%ld encode_us=%ld bytes=%d\n",
+        (long)(built - begin), (long)(b210_ra_clock(CLOCK_MONOTONIC) - built), len);
+}
+
 void send_initial_ul_rrc_message(int rnti, const uint8_t *sdu, sdu_size_t sdu_len, void *data)
 {
   gNB_MAC_INST *mac = RC.nrmac[0];
@@ -4196,8 +4250,21 @@ void send_initial_ul_rrc_message(int rnti, const uint8_t *sdu, sdu_size_t sdu_le
 
   uint8_t du2cu[1024];
   int encoded_len = 0;
-  if (UE->CellGroup)
+  const bool trace = getenv("OAI_B210_MSG4_PREWARM") != NULL;
+  int64_t w = trace ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+  int64_t c = trace ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
+  bool cached = UE->initial_encoded_len > 0 && UE->CellGroup == UE->initial_encoded_for;
+  if (cached) {
+    encoded_len = UE->initial_encoded_len;
+    memcpy(du2cu, UE->initial_encoded, encoded_len);
+  } else if (UE->CellGroup) {
     encoded_len = encode_cellGroupConfig(UE->CellGroup, du2cu, sizeof(du2cu));
+  }
+  UE->initial_encoded_for = NULL;
+  UE->initial_encoded_len = 0;
+  if (trace)
+    LOG_I(NR_MAC, "MSG4_CELL_ENCODE rnti=%04x cached=%d wall_us=%ld cpu_us=%ld bytes=%d\n",
+          rnti, cached, (long)(b210_ra_clock(CLOCK_MONOTONIC)-w), (long)(b210_ra_clock(CLOCK_THREAD_CPUTIME_ID)-c), encoded_len);
 
   DevAssert(mac->f1_config.setup_req != NULL);
   AssertFatal(mac->f1_config.setup_req->num_cells_available == 1, "can handle only one cell\n");
@@ -4237,12 +4304,39 @@ bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR
   int srb_id = 1;
   const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
   int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
-  NR_CellGroupConfig_t *cellGroupConfig = get_initial_cellGroupConfig(UE->uid,
-                                                                      UE->is_redcap,
-                                                                      scc,
-                                                                      cell,
-                                                                      &mac->rlc_config,
-                                                                      ssb_index);
+  const bool trace = getenv("OAI_B210_MSG4_PREWARM") != NULL;
+  const int64_t w = trace ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+  const int64_t build_cpu_start = trace ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
+  NR_CellGroupConfig_t *cellGroupConfig = NULL;
+  int hit = 0;
+  UE->initial_encoded_for = NULL;
+  UE->initial_encoded_len = 0;
+  if (UE->uid == 0 && !UE->is_redcap && ssb_index == 0 && cell->b210_initial.encoded_len > 0) {
+    if (cell->b210_initial.prepared) {
+      cellGroupConfig = cell->b210_initial.prepared;
+      cell->b210_initial.prepared = NULL;
+      hit = 1;
+    } else {
+      asn_dec_rval_t d = uper_decode_complete(NULL, &asn_DEF_NR_CellGroupConfig, (void **)&cellGroupConfig,
+                                             cell->b210_initial.encoded, cell->b210_initial.encoded_len);
+      if (d.code == RC_OK) {
+        hit = 2;
+      } else {
+        ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cellGroupConfig);
+        cellGroupConfig = NULL;
+      }
+    }
+  }
+  if (hit) {
+    UE->initial_encoded_for = cellGroupConfig;
+    UE->initial_encoded_len = cell->b210_initial.encoded_len;
+    memcpy(UE->initial_encoded, cell->b210_initial.encoded, UE->initial_encoded_len);
+  } else {
+    cellGroupConfig = get_initial_cellGroupConfig(UE->uid, UE->is_redcap, scc, cell, &mac->rlc_config, ssb_index);
+  }
+  if (trace)
+    LOG_I(NR_MAC, "MSG4_CELL_BUILD rnti=%04x uid=%d ssb=%d hit=%d wall_us=%ld cpu_us=%ld\n", UE->rnti,
+          UE->uid, ssb_index, hit, (long)(b210_ra_clock(CLOCK_MONOTONIC)-w), (long)(b210_ra_clock(CLOCK_THREAD_CPUTIME_ID)-build_cpu_start));
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->CellGroup);
   UE->CellGroup = cellGroupConfig;
   UE->local_bwp_id = UE->is_redcap ? 0 : cell->radio_config.first_active_bwp;

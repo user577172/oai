@@ -305,6 +305,10 @@ typedef struct {
   /// Preambles for contention-free access
   NR_preamble_ue_t preambles;
   int contention_resolution_timer;
+  int64_t b210_msg3_deadline_us;
+  int64_t b210_failed_capture_deadline_us;
+  bool b210_msg4_release_pending;
+  bool b210_msg4_identity_only;
   nr_ra_type_t ra_type;
   /// CFRA flag
   bool cfra;
@@ -863,6 +867,10 @@ typedef struct NR_UE_info {
   NR_mac_stats_t mac_stats;
   /// currently active CellGroupConfig
   NR_CellGroupConfig_t *CellGroup;
+  enum { B210_SETUP_IDLE, B210_SETUP_COMMON, B210_SETUP_AWAIT_SRB1, B210_SETUP_NAS } b210_setup_state;
+  const NR_CellGroupConfig_t *initial_encoded_for;
+  int initial_encoded_len;
+  uint8_t initial_encoded[1024];
   /// in case of reconfiguration, new CellConfig to apply
   NR_CellGroupConfig_t *reconfigCellGroup;
   NR_UE_NR_Capability_t *capability;
@@ -1276,6 +1284,13 @@ typedef struct nr_cell_sched_s {
 
   /// Physical cell description: ServingCellConfigCommon, VRB maps, MIB/SIB1, PRACH
   NR_COMMON_channels_t common_channels;
+  /* Owned by this cell under the MAC scheduler lock. */
+  struct {
+    bool attempted;
+    NR_CellGroupConfig_t *prepared;
+    int encoded_len;
+    uint8_t encoded[1024];
+  } b210_initial;
 
   /// Running PDU index for BCH/DLSCH building within one slot
   uint16_t pdu_index;

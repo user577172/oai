@@ -6,6 +6,7 @@
  * \brief     primitives used for random access
  */
 
+#include "common/utils/b210_ra_time.h"
 #include "common/platform_types.h"
 
 /* MAC */
@@ -29,6 +30,43 @@ typedef struct {
   uint16_t num_valid_rapids; // Number of accepted consecutive RAPIDs.
   const char *reason; // Static unchecked-case reason.
 } nr_rapid_check_t;
+
+/* Cache common-search-space HARQ timing while allocating this RAR. A DL
+ * slot without a legal feedback occasion can never carry a unicast Msg4. */
+static uint64_t msg4_feedback_slots;
+int nr_short_msg4_feedback_floor(int configured)
+{
+  /* The 30 kHz lab UE uses the default 1_0 K1 table. Four slots allow
+   * two milliseconds for its short TB. The actual UL symbols and PUCCH
+   * allocation are still checked by the normal feedback scheduler. */
+  return getenv("OAI_B210_MSG4_K1_4") && configured>4 ? 4 : configured;
+}
+static void cache_msg4_feedback_slots(const nr_cell_sched_t *cell, const NR_UE_info_t *ue)
+{
+  if (!getenv("OAI_B210_MSG4_DIRECT")) return;
+  const frame_structure_t *fs=&cell->frame_structure;
+  if (fs->numb_slots_frame!=20) return;
+  uint8_t k1[8];
+  const int count=get_pdsch_to_harq_feedback(ue->current_UL_BWP.pucch_Config,NR_DL_DCI_FORMAT_1_0,k1);
+  const int ntn=get_NTN_Koffset(cell->common_channels.ServingCellConfigCommon);
+  uint32_t mask=0;
+  for (int slot=0;slot<20;++slot) {
+    if (!is_dl_slot(slot,fs)) continue;
+    for (int i=0;i<count;++i) {
+      if (k1[i]<nr_short_msg4_feedback_floor(cell->radio_config.minRXTXTIME)) continue;
+      int ul=get_slot_idx_in_period((slot+k1[i]+ntn)%20,fs);
+      if (fs->frame_type==TDD && (!is_ul_slot(ul,fs) || (is_mixed_slot(ul,fs) && fs->period_cfg.tdd_slot_bitmap[ul].num_ul_symbols<2))) continue;
+      mask|=UINT32_C(1)<<slot;
+      break;
+    }
+  }
+  __atomic_store_n(&msg4_feedback_slots, ((uint64_t)ue->rnti<<32)|mask, __ATOMIC_RELEASE);
+}
+bool nr_b210_msg4_has_feedback(unsigned rnti, int slot)
+{
+  uint64_t entry=__atomic_load_n(&msg4_feedback_slots,__ATOMIC_ACQUIRE);
+  return (entry>>32)==rnti && ((entry>>slot)&1);
+}
 
 static nr_rapid_check_t check_rapid_for_prach_occasion(nr_cell_sched_t *cell, uint16_t preamble_index)
 {
@@ -688,7 +726,7 @@ static unsigned int get_slot_RA(const NR_ServingCellConfigCommon_t *scc,
   return slot_RA;
 }
 
-void nr_initiate_ra_proc(module_id_t module_idP,
+static rnti_t allocate_ra(module_id_t module_idP,
                          int phy_id,
                          frame_t frame,
                          int slot,
@@ -696,18 +734,23 @@ void nr_initiate_ra_proc(module_id_t module_idP,
                          uint8_t freq_index,
                          uint8_t symbol,
                          int16_t timing_offset,
-                         uint32_t preamble_power)
+                         uint32_t preamble_power, bool provisional)
 {
   gNB_MAC_INST *nr_mac = RC.nrmac[module_idP];
   nr_cell_sched_t* cell = nr_mac_get_cell_by_phy_id(nr_mac, phy_id);
   NR_SCHED_LOCK(&nr_mac->sched_lock);
+  if (provisional && (nr_mac->UE_info.access_ue_list[0] || nr_mac->UE_info.connected_ue_list[0]
+                      || get_softmodem_params()->nsa || get_softmodem_params()->do_ra)) {
+    NR_SCHED_UNLOCK(&nr_mac->sched_lock);
+    return 0;
+  }
   /* check if preamble exists (NSA, HO cases) */
   NR_UE_info_t *UE = get_existing_ra(nr_mac, cell, preamble_index);
   if ((get_softmodem_params()->nsa || get_softmodem_params()->do_ra) && !UE) {
     /* we are in NSA, but no UE has been configured => we ignore it */
     LOG_W(NR_MAC, "random access with preamble %d: no pre-configured RA process found\n", preamble_index);
     NR_SCHED_UNLOCK(&nr_mac->sched_lock);
-    return;
+    return 0;
   }
 
   /*
@@ -735,7 +778,7 @@ void nr_initiate_ra_proc(module_id_t module_idP,
             freq_index,
             rapid_check.num_valid_rapids);
       NR_SCHED_UNLOCK(&nr_mac->sched_lock);
-      return;
+      return 0;
     } else {
       LOG_D(NR_MAC,
             "[RAPROC] %d.%d RAPID %u symbol %u freq-index %u accepted in CBRA range [0,%u)\n",
@@ -756,7 +799,7 @@ void nr_initiate_ra_proc(module_id_t module_idP,
     if (!rnti_found) {
       LOG_E(NR_MAC, "initialisation random access: no more available RNTIs for new UE\n");
       NR_SCHED_UNLOCK(&nr_mac->sched_lock);
-      return;
+      return 0;
     }
 
     UE = get_new_nr_ue_inst(&nr_mac->UE_info.uid_allocator, rnti, NULL, cell);
@@ -764,7 +807,7 @@ void nr_initiate_ra_proc(module_id_t module_idP,
       LOG_E(NR_MAC, "FAILURE: %4d.%2d initiating RA procedure for preamble index %d: no free RA process\n", frame, slot, preamble_index);
       delete_nr_ue_data(nr_mac, UE);
       NR_SCHED_UNLOCK(&nr_mac->sched_lock);
-      return;
+      return 0;
     }
   }
 
@@ -796,7 +839,7 @@ void nr_initiate_ra_proc(module_id_t module_idP,
   }
 
   LOG_A(NR_MAC,
-        "%d.%d UE RA-RNTI %04x TC-RNTI %04x: initiating RA procedure for RAPID %u with TA %d units\n",
+        provisional ? "RAR_PLAN reserve %d.%d ra=%04x tc=%04x rapid=%d ta=%d\n" : "%d.%d UE RA-RNTI %04x TC-RNTI %04x: initiating RA procedure for RAPID %u with TA %d units\n",
         frame,
         slot,
         ra->RA_rnti,
@@ -812,7 +855,112 @@ void nr_initiate_ra_proc(module_id_t module_idP,
   // Configure RA BWP
   configure_UE_BWP(cell, scc, UE, true, NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
  
+  const rnti_t assigned = UE->rnti;
   NR_SCHED_UNLOCK(&nr_mac->sched_lock);
+  return assigned;
+}
+
+// Only the isolated, single-UE cachefix profile calls this reservation entry.
+// The normal scheduler owns the TC-RNTI, PDCCH, PDSCH and Msg3 allocation.
+uint16_t nr_b210_plan_ra(int mod, int cc, int frame, int rapid, int ta)
+{
+  return allocate_ra(mod, cc, frame, 19, rapid, 0, 0, ta, UINT32_MAX, true);
+}
+// Complete the prospective allocation with a real, matching PHY indication.
+/* One prospective RAR is live in the windowed single-UE PHY. Validate it
+ * under the MAC lock, then let the radio claim that exact grant once. */
+static uint64_t b210_authorized;
+static uint64_t b210_grant_id(int mod, uint16_t tc, int frame, int msg3_key)
+{
+  return ((uint64_t)(mod + 1) << 48) | ((uint64_t)frame << 32) | ((uint64_t)msg3_key << 16) | tc;
+}
+
+bool nr_b210_claim_grant(int mod, uint16_t tc, int frame, int msg3_key)
+{
+  uint64_t id = b210_grant_id(mod, tc, frame, msg3_key);
+  return __atomic_compare_exchange_n(&b210_authorized, &id, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static bool b210_match_grant(int mod, uint16_t tc, int frame, int msg3_key, int rapid, int ta,
+                             bool authorize, int64_t committed_us) {
+  gNB_MAC_INST *mac = RC.nrmac[mod];
+  bool ok = false;
+  NR_SCHED_LOCK(&mac->sched_lock);
+  UE_iterator(mac->UE_info.access_ue_list, ue) {
+    NR_RA_t *ra = ue->ra;
+    if (ue->rnti != tc || !ra || ra->ra_state != nrRA_WAIT_Msg3 || ra->preamble_frame != frame
+        || ra->preamble_slot != 19 || ra->Msg3_frame * 20 + ra->Msg3_slot != msg3_key) continue;
+    if (authorize) {
+      __atomic_store_n(&b210_authorized, b210_grant_id(mod, tc, frame, msg3_key), __ATOMIC_RELEASE);
+    } else {
+      ra->preamble_index = rapid;
+      ra->timing_offset = ta;
+      if (committed_us && ra->contention_resolution_timer > 0)
+        ra->b210_msg3_deadline_us = committed_us + (int64_t)ra->contention_resolution_timer * 500; /* mu=1 */
+    }
+    ok = true;
+    break;
+  }
+  NR_SCHED_UNLOCK(&mac->sched_lock);
+  return ok;
+}
+bool nr_b210_authorize_grant(int mod, uint16_t tc, int frame, int key)
+{
+  return b210_match_grant(mod,tc,frame,key,0,0,true,0);
+}
+
+bool nr_b210_apply_grant(int mod, uint16_t tc, int frame, int key, int rapid, int ta, int64_t sent_us)
+{
+  return b210_match_grant(mod,tc,frame,key,rapid,ta,false,sent_us);
+}
+
+bool nr_b210_confirm_grant(int mod, uint16_t tc, int frame, int key, int rapid, int ta)
+{
+  return b210_match_grant(mod,tc,frame,key,rapid,ta,false,0);
+}
+
+void nr_b210_set_rar_payload(uint8_t *tb, int rapid, int ta) {
+  NR_RA_HEADER_RAPID *header = (NR_RA_HEADER_RAPID *)(tb + 1);
+  NR_MAC_RAR *rar = (NR_MAC_RAR *)(tb + 2);
+  header->RAPID = rapid;
+  rar->TA1 = ta >> 5;
+  rar->TA2 = ta & 31;
+}
+/* A real failed capture can finish before the logical RAR callback. Give a
+ * retransmission two configured contention windows, even if RU time lags. */
+void nr_b210_failed_capture(int mod, uint16_t tc, int frame, int slot)
+{
+  gNB_MAC_INST *mac=RC.nrmac[mod];
+  NR_SCHED_LOCK(&mac->sched_lock);
+  NR_UE_info_t *ue=mac->UE_info.access_ue_list[0];
+  if (ue && !mac->UE_info.access_ue_list[1] && !mac->UE_info.connected_ue_list[0] && ue->rnti==tc && ue->ra) {
+    NR_RA_t *ra=ue->ra;
+    if (ra->ra_type==RA_4_STEP && ra->Msg3_frame==frame && ra->Msg3_slot==slot && ra->contention_resolution_timer>0)
+      ra->b210_failed_capture_deadline_us=b210_ra_clock(CLOCK_MONOTONIC)+(int64_t)ra->contention_resolution_timer*1000;
+  }
+  NR_SCHED_UNLOCK(&mac->sched_lock);
+}
+
+void nr_b210_abort_ra(int mod, uint16_t tc)
+{
+  gNB_MAC_INST *mac = RC.nrmac[mod];
+  NR_SCHED_LOCK(&mac->sched_lock);
+  nr_release_ra_UE(mac, tc);
+  NR_SCHED_UNLOCK(&mac->sched_lock);
+}
+void nr_initiate_ra_proc(module_id_t module_idP,
+                         int phy_id,
+                         frame_t frame,
+                         int slot,
+                         uint16_t preamble_index,
+                         uint8_t freq_index,
+                         uint8_t symbol,
+                         int16_t timing_offset,
+                         uint32_t preamble_power)
+{
+  extern bool nr_b210_plan_claimed(int,int,int,int,int) __attribute__((weak));
+  if (nr_b210_plan_claimed && nr_b210_plan_claimed(frame, slot, preamble_index, symbol, timing_offset)) return;
+  allocate_ra(module_idP, phy_id, frame, slot, preamble_index, freq_index, symbol, timing_offset, preamble_power, false);
 }
 
 static void start_ra_contention_resolution_timer(NR_RA_t *ra, const long ra_ContentionResolutionTimer, const int K2, const int scs)
@@ -876,8 +1024,11 @@ static void nr_generate_Msg3_retransmission(nr_cell_sched_t *cell,
 
   NR_pusch_dmrs_t dmrs_info = get_ul_dmrs_params(scc, ul_bwp, &tda_info, 1, 0, 0);
   int num_dmrs_symb = count_bits64_with_mask(dmrs_info.ul_dmrs_symb_pos, tda_info.startSymbolIndex, tda_info.nrOfSymbols);
-  int TBS = 0, mcsindex = 0, R = 0, Qm = 0;
-  while(TBS < 7) {  // TBS for msg3 is 7 bytes (except for RRCResumeRequest1 currently not implemented)
+  const bool compact_msg3 = getenv("OAI_B210_RA_SMALL_GRANT") != NULL;
+  // A 64-bit UL-CCCH SDU and its MAC subheader occupy nine bytes.
+  const int minimum_tbs = compact_msg3 ? 9 : 7;
+  int TBS = 0, mcsindex = compact_msg3 ? -1 : 0, R = 0, Qm = 0;
+  while (TBS < minimum_tbs) {
     mcsindex++;
     AssertFatal(mcsindex <= 28, "Exceeding MCS limit for Msg3\n");
     R = nr_get_code_rate_ul(mcsindex, ul_bwp->mcs_table);
@@ -1095,6 +1246,16 @@ static bool get_feasible_msg3_tda(const NR_ServingCellConfigCommon_t *scc,
     ra->Msg3_frame = temp.f;
     ra->Msg3_slot = temp.s;
     ra->Msg3_tda_id = i;
+    if (!is_mixed && start == 0 && nr > 7 && getenv("OAI_B210_SHORT_MSG3")) {
+      for (int j = 0; j < tda_list->list.count; ++j) {
+        const NR_PUSCH_TimeDomainResourceAllocation_t *shorter = tda_list->list.array[j];
+        if (shorter->startSymbolAndLength == get_SLIV(0, 7) && shorter->mappingType == tda_list->list.array[i]->mappingType
+            && shorter->k2 && *shorter->k2 == *tda_list->list.array[i]->k2) {
+          ra->Msg3_tda_id = j;
+          break;
+        }
+      }
+    }
     ra->Msg3_beam = beam;
     return true;
   }
@@ -1231,7 +1392,11 @@ static bool nr_get_Msg3alloc(nr_cell_sched_t *cell, int current_slot, frame_t cu
   NR_RA_t *ra = UE->ra;
   DevAssert(ra->Msg3_tda_id >= 0 && ra->Msg3_tda_id < 16);
 
-  uint16_t msg3_nb_rb = max(8, cell->min_grant_prb); // sdu has 6 or 8 bytes
+  // The existing TBS search still guarantees room for CCCH and its MAC header.
+  /* Keep the scheduler's PRB floor and its TBS/MCS search. A narrow
+   * four-step CCCH grant reduces Msg3 demapping and decoder work. */
+  const bool compact = ra->ra_type == RA_4_STEP && getenv("OAI_B210_COMPACT_MSG3");
+  uint16_t msg3_nb_rb = max(compact ? 3 : 8, cell->min_grant_prb); // sdu has 6 or 8 bytes
 
   NR_UE_UL_BWP_t *ul_bwp = &UE->current_UL_BWP;
   NR_UE_ServingCell_Info_t *sc_info = &UE->sc_info;
@@ -1267,6 +1432,8 @@ static bool nr_get_Msg3alloc(nr_cell_sched_t *cell, int current_slot, frame_t cu
   ra->msg3_nb_rb = msg3_nb_rb;
   ra->msg3_first_rb = rbStart;
   ra->msg3_bwp_start = bwpStart;
+  extern void nr_b210_grant_slot(int, int) __attribute__((weak));
+  if (nr_b210_grant_slot) nr_b210_grant_slot(ra->Msg3_frame, ra->Msg3_slot);
   LOG_I(NR_MAC,
         "UE %04x: Msg3 scheduled at %d.%d (%d.%d TDA %u) start %d RBs %d\n",
         UE->rnti,
@@ -1322,8 +1489,11 @@ nr_add_msg3(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, NR_UE_info_t *U
   NR_tda_info_t tda_info = get_ul_tda_info(ul_bwp, 0, NR_SearchSpace__searchSpaceType_PR_common, TYPE_TC_RNTI_, ra->Msg3_tda_id);
   NR_pusch_dmrs_t dmrs_info = get_ul_dmrs_params(scc, ul_bwp, &tda_info, 1, 0, 0);
   int num_dmrs_symb = count_bits64_with_mask(dmrs_info.ul_dmrs_symb_pos, tda_info.startSymbolIndex, tda_info.nrOfSymbols);
-  int TBS = 0, mcsindex = 0, R = 0, Qm = 0;
-  while(TBS < 7) {  // TBS for msg3 is 7 bytes (except for RRCResumeRequest1 currently not implemented)
+  const bool compact_msg3 = getenv("OAI_B210_RA_SMALL_GRANT") != NULL;
+  // A 64-bit UL-CCCH SDU and its MAC subheader occupy nine bytes.
+  const int minimum_tbs = compact_msg3 ? 9 : 7;
+  int TBS = 0, mcsindex = compact_msg3 ? -1 : 0, R = 0, Qm = 0;
+  while (TBS < minimum_tbs) {
     mcsindex++;
     AssertFatal(mcsindex <= 28, "Exceeding MCS limit for Msg3\n");
     R = nr_get_code_rate_ul(mcsindex, ul_bwp->mcs_table);
@@ -1379,6 +1549,9 @@ nr_add_msg3(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, NR_UE_info_t *U
 
   // calling function to fill rar message
   nr_fill_rar(UE, RAR_pdu, pusch_pdu);
+  extern void nr_b210_stage_msg3(int, int, const nfapi_nr_pusch_pdu_t *) __attribute__((weak));
+  if (nr_b210_stage_msg3 && future_ul_tti_req->n_pdus == 1 && future_ul_tti_req->n_group == 0)
+    nr_b210_stage_msg3(ra->Msg3_frame, ra->Msg3_slot, pusch_pdu);
 }
 
 static bool check_msg2_monitoring(const NR_SearchSpace_t *ss, int slots_per_frame, int current_frame, int current_slot)
@@ -1660,6 +1833,26 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
   int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
   NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config = &cell->type0_PDCCH_CSS_config[ssb_index];
   int mux_pattern = type0_PDCCH_CSS_config ? type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern : 1;
+  // Use only a row present in the same common allocation list signalled to the UE.
+  NR_PDSCH_TimeDomainResourceAllocationList_t *rows = get_dl_tdalist(dl_bwp, coresetid, ss->searchSpaceType->present, TYPE_RA_RNTI_);
+  const char *compact = getenv("OAI_B210_COMPACT_RAR");
+  const char *short_rar = getenv("OAI_B210_SHORT_RAR");
+  const bool two_symbols = short_rar && strcmp(short_rar, "1") == 0;
+  const long rar_mapping = two_symbols ? NR_PDSCH_TimeDomainResourceAllocation__mappingType_typeB
+                                       : NR_PDSCH_TimeDomainResourceAllocation__mappingType_typeA;
+  bool short_allocation = false;
+  if (compact && strcmp(compact, "1") == 0 && rows && is_dl_slot(slotP, &cell->frame_structure)) {
+    const int start = coreset->duration;
+    for (int i = 0; start <= 2 && i < rows->list.count; ++i) {
+      const NR_PDSCH_TimeDomainResourceAllocation_t *row = rows->list.array[i];
+      if (row->mappingType == rar_mapping &&
+          row->startSymbolAndLength == get_SLIV(start, two_symbols ? 2 : 4) && (!row->k0 || *row->k0 == 0)) {
+        time_domain_assignment = i;
+        short_allocation = two_symbols;
+        break;
+      }
+    }
+  }
   NR_tda_info_t tda_info = get_dl_tda_info(dl_bwp,
                                            ss->searchSpaceType->present,
                                            time_domain_assignment,
@@ -1671,9 +1864,15 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
   if (!tda_info.valid_tda)
     return false;
 
+  if (compact && cell->frame_structure.frame_type == TDD) {
+    const frame_structure_t *fs = &cell->frame_structure;
+    const int slot_idx = get_slot_idx_in_period(slotP, fs);
+    if (is_mixed_slot(slot_idx, fs) && tda_info.startSymbolIndex + tda_info.nrOfSymbols > fs->period_cfg.tdd_slot_bitmap[slot_idx].num_dl_symbols)
+      return false;
+  }
   int rbStart = 0;
   int rbSize = 0;
-  uint16_t msg2_nb_rb = max(8, cell->min_grant_prb); // RAR TBS is 9 bytes
+  uint16_t msg2_nb_rb = max(short_allocation ? 20 : 8, cell->min_grant_prb); // RAR TBS is 9 bytes
   const uint16_t msg2_mask = SL_to_bitmap(tda_info.startSymbolIndex, tda_info.nrOfSymbols);
   bwp_info_t bwp_info = get_pdsch_bwp_start_size(cell, UE);
   uint16_t *vrb_map = cc->vrb_map[beam.idx];
@@ -1720,6 +1919,13 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
   float ta_unit_ns = T_c_ns * 16 * 64 / (1 << numerology);
   float rtt_ns = ta_unit_ns * ra->timing_offset;
   float distance_in_meters = (float) SPEED_OF_LIGHT * rtt_ns / 1000 / 1000 / 1000 / 2;
+  extern void nr_b210_rar_mark(int,int,uint16_t) __attribute__((weak));
+  cache_msg4_feedback_slots(cell,UE);
+  if (nr_b210_rar_mark) nr_b210_rar_mark(frameP,slotP,UE->rnti);
+  extern bool nr_b210_preparing(void) __attribute__((weak));
+  struct timespec rar_time;
+  clock_gettime(CLOCK_MONOTONIC, &rar_time);
+  LOG_I(NR_MAC,nr_b210_preparing && nr_b210_preparing() ? "RAR_PLAN mac_us=%ld tx=%d.%d rapid=%d tc=%04x ra=%04x tda=%d start=%d symbols=%d\n" : "RA_TIME rar_mac_us=%ld tx=%d.%d rapid=%d tc=%04x ra=%04x tda=%d start=%d symbols=%d\n",rar_time.tv_sec*1000000L+rar_time.tv_nsec/1000,frameP,slotP,ra->preamble_index,UE->rnti,ra->RA_rnti,time_domain_assignment,tda_info.startSymbolIndex,tda_info.nrOfSymbols);
   LOG_A(NR_MAC,
         "UE %04x: %d.%d Generating RA-Msg2 DCI, RA RNTI 0x%x, state %d, preamble_index(RAPID) %d, "
         "timing_offset = %d (estimated distance %.1f [m])\n",
@@ -1862,6 +2068,7 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
   NR_UE_DL_BWP_t *dl_bwp = &UE->current_DL_BWP;
 
   // if it is a DL slot, if the RA is in MSG4 state
+  if (!is_dl_slot(slotP, &cell->frame_structure) && getenv("OAI_B210_MSG4_DIRECT")) LOG_I(NR_MAC,"MSG4_ALLOC_SKIP rnti=%04x reason=dl_slot\n",UE->rnti);
   if (is_dl_slot(slotP, &cell->frame_structure)) {
     NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
     NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
@@ -1876,8 +2083,13 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
     /* get the PID of a HARQ process awaiting retrnasmission, or -1 otherwise */
     int current_harq_pid = sched_ctrl->retrans_dl_harq.head;
 
-    logical_chan_id_t lcid = 0;
-    if (current_harq_pid < 0) {
+      logical_chan_id_t lcid = 0;
+  extern bool nr_b210_msg4_identity_only(unsigned) __attribute__((weak));
+  extern bool nr_b210_direct4_held(unsigned) __attribute__((weak));
+  if (current_harq_pid < 0)
+    ra->b210_msg4_identity_only = ra->ra_type == RA_4_STEP && (UE->CellGroup || (nr_b210_direct4_held && nr_b210_direct4_held(UE->rnti))) && nr_b210_msg4_identity_only
+                                   && nr_b210_msg4_identity_only(UE->rnti);
+  if (current_harq_pid < 0 && !ra->b210_msg4_identity_only) {
       const logical_chan_id_t lcid_l[2] = {DL_SCH_LCID_CCCH, DL_SCH_LCID_DCCH};
       mac_rlc_status_resp_t stat[2];
       nr_mac_rlc_status_ind(UE->rnti, frameP, 2, lcid_l, stat);
@@ -1891,14 +2103,17 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
         mac_sdu_length = stat[1].bytes_in_buffer;
         lcid = lcid_l[1];
       } else {
-        return; // no data to forward
+        if (getenv("OAI_B210_MSG4_DIRECT")) LOG_I(NR_MAC,"MSG4_ALLOC_SKIP rnti=%04x reason=rlc_empty\n",UE->rnti);
+      return; // no data to forward
       }
     }
 
     const int n_slots_frame = cell->frame_structure.numb_slots_frame;
     NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame);
-    if (beam.idx < 0)
+    if (beam.idx < 0) {
+      if (getenv("OAI_B210_MSG4_DIRECT")) LOG_I(NR_MAC,"MSG4_ALLOC_SKIP rnti=%04x reason=beam\n",UE->rnti);
       return;
+    }
 
     // get CCEindex, needed also for PUCCH and then later for PDCCH
     int aggregation_level;
@@ -1927,6 +2142,21 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
     uint8_t time_domain_assignment = get_dl_tda(nr_mac, cell, slotP);
     NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config = &cell->type0_PDCCH_CSS_config[ssb_index];
     int mux_pattern = type0_PDCCH_CSS_config ? type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern : 1;
+    /* TC-RNTI Msg4 can select only a row the UE learned from the common
+     * allocation list. Keep the configured default if no compact row fits. */
+    if (ra->b210_msg4_identity_only && current_harq_pid < 0 && getenv("OAI_B210_SHORT_RAR")) {
+      const NR_PDSCH_TimeDomainResourceAllocationList_t *rows = get_dl_tdalist(dl_bwp,coreset->controlResourceSetId,ss->searchSpaceType->present,TYPE_TC_RNTI_);
+      if (rows) {
+        for (int i=0; i<rows->list.count; ++i) {
+          const NR_PDSCH_TimeDomainResourceAllocation_t *row=rows->list.array[i];
+          if (row->mappingType == NR_PDSCH_TimeDomainResourceAllocation__mappingType_typeB &&
+              row->startSymbolAndLength == get_SLIV(coreset->duration,2) && (!row->k0 || *row->k0==0)) {
+            time_domain_assignment=i;
+            break;
+          }
+        }
+      }
+    }
     NR_tda_info_t msg4_tda = get_dl_tda_info(dl_bwp,
                                              ss->searchSpaceType->present,
                                              time_domain_assignment,
@@ -1936,6 +2166,7 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
                                              coreset->controlResourceSetId,
                                              false);
     if (!msg4_tda.valid_tda) {
+      if (getenv("OAI_B210_MSG4_DIRECT")) LOG_I(NR_MAC,"MSG4_ALLOC_SKIP rnti=%04x reason=tda\n",UE->rnti);
       reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
       return;
     }
@@ -1944,8 +2175,10 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
     if(current_harq_pid >= 0) { // in case of retransmission
       NR_UE_harq_t *harq = &sched_ctrl->harq_processes[current_harq_pid];
       DevAssert(!harq->is_waiting);
-      pdu_length = harq->tb_size;
-    } else {
+          pdu_length = harq->tb_size;
+  } else if (ra->b210_msg4_identity_only) {
+    pdu_length = sizeof(NR_MAC_SUBHEADER_FIXED) + sizeof(ra->cont_res_id);
+  } else {
       uint8_t subheader_len = (mac_sdu_length < 256) ? sizeof(NR_MAC_SUBHEADER_SHORT) : sizeof(NR_MAC_SUBHEADER_LONG);
       pdu_length = mac_sdu_length + subheader_len + 13; // 13 is contention resolution length of msgB. It is divided into 3 parts:
       // BI MAC subheader (1 Oct) + SuccessRAR MAC subheader (1 Oct) + SuccessRAR (11 Oct)
@@ -1957,23 +2190,23 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
     uint8_t mcsIndex = 0;
     uint8_t tb_scaling = 0;
     uint32_t tb_size = 0;
-    int msg4_nr_rb = 0;
-    // increase PRBs until we get to BWPSize or TBS is bigger than MAC PDU size
+    // For the initial MCS choose the first fitting RB count, including on TBS plateaus.
+    // If the BWP is exhausted, retain the full-width grant while increasing MCS.
+    const int dmrs_re = dmrs_info.N_PRB_DMRS * dmrs_info.N_DMRS_SLOT;
+    int lo = 1, hi = bwp_info.bwpSize;
+    while (lo < hi) {
+      const int mid = lo + (hi - lo) / 2;
+      const uint32_t bytes = nr_compute_tbs(nr_get_Qm_dl(0, mcsTableIdx), nr_get_code_rate_dl(0, mcsTableIdx),
+                                            mid, msg4_tda.nrOfSymbols, dmrs_re, 0, tb_scaling, 1) >> 3;
+      if (bytes < pdu_length) lo = mid + 1;
+      else hi = mid;
+    }
+    const int msg4_nr_rb = lo;
     do {
-      if(msg4_nr_rb < bwp_info.bwpSize)
-        msg4_nr_rb++;
-      else
-        mcsIndex++;
-      LOG_D(NR_MAC,"Calling nr_compute_tbs with N_PRB_DMRS %d, N_DMRS_SLOT %d\n",dmrs_info.N_PRB_DMRS,dmrs_info.N_DMRS_SLOT);
-      tb_size = nr_compute_tbs(nr_get_Qm_dl(mcsIndex, mcsTableIdx),
-                               nr_get_code_rate_dl(mcsIndex, mcsTableIdx),
-                               msg4_nr_rb,
-                               msg4_tda.nrOfSymbols,
-                               dmrs_info.N_PRB_DMRS * dmrs_info.N_DMRS_SLOT,
-                               0,
-                               tb_scaling,1) >> 3;
-    } while (tb_size < pdu_length && mcsIndex<=28);
-
+      tb_size = nr_compute_tbs(nr_get_Qm_dl(mcsIndex, mcsTableIdx), nr_get_code_rate_dl(mcsIndex, mcsTableIdx),
+                               msg4_nr_rb, msg4_tda.nrOfSymbols, dmrs_re, 0, tb_scaling, 1) >> 3;
+      if (tb_size >= pdu_length) break;
+    } while (++mcsIndex <= 28);
     AssertFatal(tb_size >= pdu_length, "Cannot allocate %s\n", ra_type_str);
 
     int rbStart = 0;
@@ -1990,6 +2223,7 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
     LOG_D(NR_MAC, "Msg4 r_pucch %d CCEIndex %d\n", r_pucch, CCEIndex);
     int alloc = nr_acknack_scheduling(cell, UE, frameP, slotP, UE->UE_beam_index, r_pucch, 1);
     if (alloc < 0) {
+      if (getenv("OAI_B210_MSG4_DIRECT")) LOG_I(NR_MAC,"MSG4_ALLOC_SKIP rnti=%04x reason=pucch\n",UE->rnti);
       LOG_D(NR_MAC,"Couldn't find a pucch allocation for ack nack (msg4) in frame %d slot %d\n", frameP, slotP);
       reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
       return;
@@ -2017,41 +2251,49 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
     // Bytes to be transmitted
     if (harq->round == 0) {
       uint16_t mac_pdu_length = 0;
+      if (ra->b210_msg4_identity_only) {
+      NR_MAC_SUBHEADER_FIXED *ce = (NR_MAC_SUBHEADER_FIXED *)buf;
+      *ce = (NR_MAC_SUBHEADER_FIXED){.LCID = DL_SCH_LCID_CON_RES_ID};
+      memcpy(buf + sizeof(*ce), ra->cont_res_id, sizeof(ra->cont_res_id));
+      ra->mac_pdu_length = sizeof(*ce) + sizeof(ra->cont_res_id);
+      if (!(nr_b210_direct4_held && nr_b210_direct4_held(UE->rnti))) LOG_I(NR_MAC,"MSG4_IDENTITY rnti=%04x bytes=%d tbs=%d rb=%d\n",UE->rnti,ra->mac_pdu_length,tb_size,rbSize);
+    } else {
       if (ra->ra_type == RA_4_STEP) {
-        // UE Contention Resolution Identity MAC CE
-        mac_pdu_length = nr_write_ce_dlsch_pdu(nr_mac, sched_ctrl, buf, 255, ra->cont_res_id);
-      } else if (ra->ra_type == RA_2_STEP) {
-        mac_pdu_length = nr_fill_successrar(sched_ctrl,
-                                            UE->rnti,
-                                            ra->cont_res_id,
-                                            pucch->resource_indicator,
-                                            pucch->timing_indicator,
-                                            buf,
-                                            mac_pdu_length);
-      } else {
-        AssertFatal(false, "RA type %d not implemented!\n", ra->ra_type);
-      }
+          // UE Contention Resolution Identity MAC CE
+          mac_pdu_length = nr_write_ce_dlsch_pdu(nr_mac, sched_ctrl, buf, 255, ra->cont_res_id);
+        } else if (ra->ra_type == RA_2_STEP) {
+          mac_pdu_length = nr_fill_successrar(sched_ctrl,
+                                              UE->rnti,
+                                              ra->cont_res_id,
+                                              pucch->resource_indicator,
+                                              pucch->timing_indicator,
+                                              buf,
+                                              mac_pdu_length);
+        } else {
+          AssertFatal(false, "RA type %d not implemented!\n", ra->ra_type);
+        }
 
-      uint8_t buffer[CCCH_SDU_SIZE];
-      uint8_t mac_subheader_len = sizeof(NR_MAC_SUBHEADER_SHORT);
-      // Get RLC data on the SRB (RRCSetup, RRCReestablishment)
-      mac_sdu_length = nr_mac_rlc_data_req(nr_mac->Mod_id, UE->rnti, true, lcid, CCCH_SDU_SIZE, (char *)buffer);
+        uint8_t buffer[CCCH_SDU_SIZE];
+        uint8_t mac_subheader_len = sizeof(NR_MAC_SUBHEADER_SHORT);
+        // Get RLC data on the SRB (RRCSetup, RRCReestablishment)
+        mac_sdu_length = nr_mac_rlc_data_req(nr_mac->Mod_id, UE->rnti, true, lcid, CCCH_SDU_SIZE, (char *)buffer);
 
-      if (mac_sdu_length < 256) {
-        ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->R = 0;
-        ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->F = 0;
-        ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->LCID = lcid;
-        ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->L = mac_sdu_length;
-        ra->mac_pdu_length = mac_pdu_length + mac_sdu_length + sizeof(NR_MAC_SUBHEADER_SHORT);
-      } else {
-        mac_subheader_len = sizeof(NR_MAC_SUBHEADER_LONG);
-        ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->R = 0;
-        ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->F = 1;
-        ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->LCID = lcid;
-        ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->L = htons(mac_sdu_length);
-        ra->mac_pdu_length = mac_pdu_length + mac_sdu_length + sizeof(NR_MAC_SUBHEADER_LONG);
-      }
-      memcpy(&buf[mac_pdu_length + mac_subheader_len], buffer, mac_sdu_length);
+        if (mac_sdu_length < 256) {
+          ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->R = 0;
+          ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->F = 0;
+          ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->LCID = lcid;
+          ((NR_MAC_SUBHEADER_SHORT *)&buf[mac_pdu_length])->L = mac_sdu_length;
+          ra->mac_pdu_length = mac_pdu_length + mac_sdu_length + sizeof(NR_MAC_SUBHEADER_SHORT);
+        } else {
+          mac_subheader_len = sizeof(NR_MAC_SUBHEADER_LONG);
+          ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->R = 0;
+          ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->F = 1;
+          ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->LCID = lcid;
+          ((NR_MAC_SUBHEADER_LONG *)&buf[mac_pdu_length])->L = htons(mac_sdu_length);
+          ra->mac_pdu_length = mac_pdu_length + mac_sdu_length + sizeof(NR_MAC_SUBHEADER_LONG);
+        }
+        memcpy(&buf[mac_pdu_length + mac_subheader_len], buffer, mac_sdu_length);
+    }
     }
 
     rnti_t rnti = ra->ra_type == RA_4_STEP ? UE->rnti : ra->MsgB_rnti;
@@ -2124,7 +2366,15 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
       vrb_map[bwp_info.bwpStart + rb + rbStart] |= msg4_mask;
     }
 
+    extern void nr_b210_mark_msg4(int, int, unsigned) __attribute__((weak));
+    if (ra->ra_type == RA_4_STEP && nr_b210_mark_msg4)
+      nr_b210_mark_msg4(frameP, slotP, UE->rnti);
     ra->ra_state = nrRA_WAIT_Msg4_MsgB_ACK;
+  extern void nr_b210_short_msg4_grant(unsigned,int,int,int,int,int) __attribute__((weak));
+  if (ra->b210_msg4_identity_only && nr_b210_short_msg4_grant && nr_b210_direct4_held && nr_b210_direct4_held(UE->rnti)) {
+    nr_b210_short_msg4_grant(UE->rnti,ra->mac_pdu_length,harq->tb_size,rbSize,pucch->frame,pucch->ul_slot);
+    return;
+  }
     LOG_I(NR_MAC,
           "UE %04x Generate %s: feedback at %4d.%2d, payload %d bytes, next state nrRA_WAIT_Msg4_MsgB_ACK\n",
           UE->rnti,
@@ -2158,7 +2408,16 @@ bool nr_check_Msg4_MsgB_Ack(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t
             UE->CellGroup ? "UE Connected" : "UE Rejected");
       if (UE->CellGroup) {
         // we configure the UE using common search space with DCIX0 while waiting for a reconfiguration
-        configure_UE_BWP(cell, scc, UE, false, NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
+        if (ra->b210_msg4_identity_only) UE->b210_setup_state = B210_SETUP_COMMON;
+      configure_UE_BWP(cell, scc, UE, false, NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
+                // RRCSetup remains owned by RLC until an ordinary PDSCH sends SRB0.
+        // The connected scheduler starts in the common search space above.
+        if (ra->b210_msg4_identity_only) {
+          extern void nr_b210_connected_begin(unsigned) __attribute__((weak));
+        if (nr_b210_connected_begin) nr_b210_connected_begin(UE->rnti);
+        nr_lc_config_t srb0 = {.lcid = DL_SCH_LCID_CCCH, .priority = 1};
+          nr_mac_add_lcid(sched_ctrl, &srb0);
+        }
         transition_ra_connected_nr_ue(nr_mac, UE);
       } else {  // in case of  UE reject
         nr_release_ra_UE(nr_mac, UE->rnti);
@@ -2182,12 +2441,22 @@ bool nr_check_Msg4_MsgB_Ack(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t
 /** @brief remove the UE with RNTI rnti from list of UEs doing RA.
  *
  * The corresponding function to add is add_new_UE_RA(). */
+extern bool nr_b210_calendar_live(void) __attribute__((weak));
+extern void nr_b210_set_prach_only(bool) __attribute__((weak));
 void nr_release_ra_UE(gNB_MAC_INST *mac, rnti_t rnti)
 {
+  uint64_t id = __atomic_load_n(&b210_authorized, __ATOMIC_ACQUIRE);
+  if (id && (uint16_t)id == rnti)
+    __atomic_compare_exchange_n(&b210_authorized, &id, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   NR_UEs_t *UE_info = &mac->UE_info;
   NR_UE_info_t *UE = remove_UE_from_list(NR_NB_RA_PROC_MAX, UE_info->access_ue_list, rnti);
   if (UE) {
     delete_nr_ue_data(mac, UE);
+    if (nr_b210_calendar_live && nr_b210_set_prach_only && nr_b210_calendar_live()
+        && !mac->UE_info.access_ue_list[0] && !mac->UE_info.connected_ue_list[0]) {
+      nr_b210_set_prach_only(true);
+      if (getenv("OAI_B210_RA_RECOVERY")) LOG_I(NR_MAC, "RA_REARM released=%04x\n", rnti);
+    }
   } else {
     LOG_W(NR_MAC,"Call to release RA UE with rnti %04x, but not existing\n", rnti);
   }
@@ -2202,6 +2471,7 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
                     nfapi_nr_tx_data_request_t *TX_req)
 {
   start_meas(&cell->schedule_ra);
+  extern bool nr_b210_take_unsent_rar(uint16_t tc_rnti) __attribute__((weak));
   // releasing a UE modifies access_ue_list: collect them and release after the loop
   rnti_t to_release[NR_NB_RA_PROC_MAX];
   int num_release = 0;
@@ -2212,6 +2482,44 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
     if (ra->ra_state != nrRA_gNB_IDLE)
       LOG_D(NR_MAC, "UE %04x frame.slot %d.%d RA state: %d\n", UE->rnti, frameP, slotP, ra->ra_state);
 
+    if (ra->b210_msg4_release_pending) continue;
+    // A RAR discarded before UHD submission cannot produce Msg3. Cancel only
+    // this grant under the MAC scheduler lock and allow the UE to retry PRACH.
+    const bool failed_capture = ra->b210_failed_capture_deadline_us &&
+        (ra->ra_state == nrRA_WAIT_Msg3 || ra->ra_state == nrRA_Msg3_retransmission) &&
+        b210_ra_clock(CLOCK_MONOTONIC) >= ra->b210_failed_capture_deadline_us;
+    if (ra->ra_type == RA_4_STEP && (failed_capture || (ra->ra_state == nrRA_WAIT_Msg3 &&
+        nr_b210_take_unsent_rar && nr_b210_take_unsent_rar(UE->rnti)))) {
+      if (failed_capture) LOG_I(NR_MAC,"MSG3_CAPTURE_EXPIRED tc=%04x grant=%d.%d\n",UE->rnti,ra->Msg3_frame,ra->Msg3_slot);
+      // Remove the future PUSCH that was reserved with this unsent grant.
+      // Leaving it queued makes the RU switch out of PRACH acquisition again.
+      const int idx = ul_buffer_index(ra->Msg3_frame, ra->Msg3_slot,
+                                      cell->frame_structure.numb_slots_frame, cell->UL_tti_req_ahead_size);
+      nfapi_nr_ul_tti_request_t *req = &cell->UL_tti_req_ahead[idx];
+      if (req->SFN == ra->Msg3_frame && req->Slot == ra->Msg3_slot) {
+        for (int j = 0; j < req->n_pdus; j++) {
+          if (req->pdus_list[j].pdu_type != NFAPI_NR_UL_CONFIG_PUSCH_PDU_TYPE || req->pdus_list[j].pusch_pdu.rnti != UE->rnti)
+            continue;
+          memmove(&req->pdus_list[j], &req->pdus_list[j + 1], (req->n_pdus - j - 1) * sizeof(req->pdus_list[0]));
+          req->n_pdus--;
+          LOG_I(NR_MAC, "Removed unsent Msg3 grant tc=%04x UL=%d.%d\n", UE->rnti, req->SFN, req->Slot);
+          break;
+        }
+      }
+      LOG_I(NR_MAC, "Cancelled unsent B210 RAR tc=%04x at %d.%d\n", UE->rnti, frameP, slotP);
+      to_release[num_release++] = UE->rnti;
+      continue;
+    }
+    /* A missing Msg3 cannot hold the single-user acquisition calendar forever.
+     * Give the real RU a full radio frame after its scheduled receive slot. */
+    if (ra->ra_state == nrRA_WAIT_Msg3 && ra->b210_msg3_deadline_us) {
+      int lag = (frameP * 20 + slotP - ra->Msg3_frame * 20 - ra->Msg3_slot + 20480) % 20480;
+      if (lag >= 20 && lag < 10240 && b210_ra_clock(CLOCK_MONOTONIC) > ra->b210_msg3_deadline_us) {
+        LOG_W(NR_MAC, "RA_AIR_TIMEOUT tc=%04x grant=%d.%d cursor=%d.%d\n", UE->rnti,ra->Msg3_frame,ra->Msg3_slot,frameP,slotP);
+        to_release[num_release++] = UE->rnti;
+        continue;
+      }
+    }
     // Check RA Contention Resolution timer (TODO check this procedure)
     if (ra->ra_type == RA_4_STEP && ra->ra_state > nrRA_WAIT_Msg3) {
       ra->contention_resolution_timer--;
@@ -2234,7 +2542,17 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
       case nrRA_Msg3_retransmission:
         nr_generate_Msg3_retransmission(cell, frameP, slotP, UE, ul_dci_req);
         break;
-      case nrRA_Msg4:
+      case nrRA_Msg4: {
+        extern int nr_b210_msg4_opportunity(unsigned,int,int) __attribute__((weak));
+        const int eligible = nr_b210_msg4_opportunity ? nr_b210_msg4_opportunity(UE->rnti,frameP,slotP) : 1;
+        if (eligible < 0) {
+          const bool requested = UE->CellGroup && nr_mac_request_release_ue(mac, UE->rnti);
+          if (requested) ra->b210_msg4_release_pending = true;
+          else to_release[num_release++] = UE->rnti;
+        }
+        if (eligible <= 0) break;
+      }
+      /* fall through */
       case nrRA_MsgB:
         nr_generate_Msg4_MsgB(mac, cell, frameP, slotP, UE, DL_req, TX_req);
         break;
@@ -2244,5 +2562,8 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
   }
   for (int i = 0; i < num_release; i++)
     nr_release_ra_UE(mac, to_release[i]);
+  extern void nr_b210_mac_idle_rearm(void) __attribute__((weak));
+  if (nr_b210_mac_idle_rearm && !mac->UE_info.access_ue_list[0] && !mac->UE_info.connected_ue_list[0])
+    nr_b210_mac_idle_rearm();
   stop_meas(&cell->schedule_ra);
 }

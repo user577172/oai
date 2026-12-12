@@ -3237,6 +3237,15 @@ void idft_implementation(uint8_t sizeidx, int16_t *input, int16_t *output, unsig
   const int algn = 0x1F;
   AssertFatal(((intptr_t)output & algn) == 0, "Output buffer should be %d-byte aligned: %p\n", algn + 1, output);
 
+#ifdef __riscv
+  // An unallocated 30 kHz, 24-RB OFDM symbol has a zero 512-point IFFT.
+  static const c16_t zero_symbol[512];
+  if (sizeidx == IDFT_512 && memcmp(input, zero_symbol, sizeof(zero_symbol)) == 0) {
+    memset(output, 0, sizeof(zero_symbol));
+    return;
+  }
+#endif
+
   if (((intptr_t)input) & algn) {
     const size_t bytes = (size_t)idft_ftab[sizeidx].size * sizeof(c16_t);
     c16_t *tmp = aligned_malloc64(bytes);

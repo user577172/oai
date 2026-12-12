@@ -310,6 +310,27 @@ int nr_dl_proportional_fair(const nr_dl_sched_params_t *params, nr_dl_candidate_
       continue;
 
     int mcs = cand->sched_pdsch.mcs;
+    const uint32_t ccch_bytes = cand->pending_bytes_per_lcid[DL_SCH_LCID_CCCH];
+    if (ccch_bytes && getenv("OAI_B210_CONNECTED_WINDOWS")) {
+      /* RLC TM cannot segment SRB0. Size the grant before reserving CCE,
+       * PUCCH and HARQ, using the same overhead as post-processing. */
+      const NR_pdsch_dmrs_t dmrs = get_dl_dmrs_params(params->cell->common_channels.ServingCellConfigCommon,
+                                                      &cand->UE->current_DL_BWP,
+                                                      &cand->sched_pdsch.tda_info,
+                                                      cand->sched_pdsch.nrOfLayers);
+      const int overhead = 12 + (cand->UE->UE_sched_ctrl.ta_apply ? 2 : 0);
+      const int max_mcs = min(cand->max_mcs, params->cell->dl_bler.max_mcs);
+      uint16_t needed_rbs = 0;
+      uint32_t tbs = 0;
+      for (; mcs <= max_mcs; ++mcs) {
+        if (nr_find_nb_rb(nr_get_Qm_dl(mcs, cand->mcs_table),
+                          nr_get_code_rate_dl(mcs, cand->mcs_table), 1, cand->sched_pdsch.nrOfLayers,
+                          cand->sched_pdsch.tda_info.nrOfSymbols, dmrs.N_PRB_DMRS * dmrs.N_DMRS_SLOT,
+                          ccch_bytes + overhead, min_rbSize, rbSize, &tbs, &needed_rbs)) break;
+      }
+      if (mcs > max_mcs) continue;
+      rbSize = needed_rbs;
+    }
     COMMIT_ALLOC(params, cand, rbStart, rbSize, mcs, n_scheduled);
   }
 

@@ -443,13 +443,19 @@ void init_nr_transport(PHY_VARS_gNB *gNB)
   else
     buffer_ul_slots = (nb_ul_slots_period < slot_ahead) ? nb_ul_slots_period : slot_ahead;
 
-  gNB->max_nb_pusch = buffer_ul_slots ? MAX_MOBILES_PER_GNB * buffer_ul_slots : 1;
+  const int pusch_queue_size = buffer_ul_slots ? MAX_MOBILES_PER_GNB * buffer_ul_slots : 1;
+  // Queue entries describe future grants. Decoder state is indexed separately
+  // by (RNTI, HARQ PID); a single UE has at most NR_MAX_HARQ_PROCESSES PIDs.
+  const char *single_ue = getenv("OAI_B210_SINGLE_UE");
+  gNB->max_nb_pusch = single_ue && strcmp(single_ue, "1") == 0
+                          ? min(pusch_queue_size, NR_MAX_HARQ_PROCESSES)
+                          : pusch_queue_size;
 
   int max_nb_pucch = buffer_ul_slots ? MAX_MOBILES_PER_GNB * buffer_ul_slots : 1;
   bool ret;
   ret = spsc_q_alloc(&gNB->pucch_queue, max_nb_pucch, sizeof(NR_gNB_PUCCH_job_t));
   DevAssert(ret);
-  ret = spsc_q_alloc(&gNB->pusch_queue, gNB->max_nb_pusch, sizeof(NR_gNB_PUSCH_job_t));
+  ret = spsc_q_alloc(&gNB->pusch_queue, pusch_queue_size, sizeof(NR_gNB_PUSCH_job_t));
   DevAssert(ret);
 
   int max_nb_srs = buffer_ul_slots ? buffer_ul_slots << 1 : 1; // assuming at most 2 SRS per slot

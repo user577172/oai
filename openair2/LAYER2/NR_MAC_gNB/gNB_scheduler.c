@@ -139,6 +139,7 @@ void gNB_dlsch_ulsch_scheduler(module_id_t module_idP, const int cell_id, frame_
   NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
 
   NR_SCHED_LOCK(&gNB->sched_lock);
+  nr_b210_prepare_initial_template(gNB, cell);
   int slots_frame = cell->frame_structure.numb_slots_frame;
   clear_beam_information(&cell->beam_info, frame, slot, slots_frame);
 
@@ -163,6 +164,48 @@ void gNB_dlsch_ulsch_scheduler(module_id_t module_idP, const int cell_id, frame_
   nr_mac_sensing_reserve_ul_slot(cell, prev_slot, frame);
 #endif /* E3_AGENT */
   clear_nr_nfapi_information(cell, frame, slot);
+  extern unsigned nr_b210_connected_rnti(void) __attribute__((weak));
+  if (nr_b210_connected_rnti && nr_b210_connected_rnti() && slots_frame == 20) {
+    static _Thread_local int previous = -1;
+    static _Thread_local const nr_cell_sched_t *previous_cell;
+    const int key = frame * slots_frame + slot, cycle = 1024 * slots_frame;
+    if (previous_cell != cell || (previous + 1) % cycle != key) {
+      /* No UCI arrives for feedback skipped by the windowed radio. Keep two
+       * frames of grace for RX work that has already entered the pipeline. */
+      NR_UE_info_t *ue = find_nr_UE(&gNB->UE_info, nr_b210_connected_rnti());
+      if (ue && previous_cell == cell && previous >= 0) {
+        int cutoff = (frame + 1024 - 2) % 1024;
+        nr_expire_dl_feedback_before(cutoff, slot, ue, cell->dl_bler.harq_round_max);
+        /* PUCCH reservations refer to future RF slots. A skipped occasion can
+         * occupy the same ring entry as the next valid SR or HARQ feedback. */
+        NR_UE_sched_ctrl_t *ctrl = &ue->UE_sched_ctrl;
+        for (int i = 0; i < ctrl->sched_pucch_size; ++i) {
+          NR_sched_pucch_t *pucch = &ctrl->sched_pucch[i];
+          if (!pucch->active)
+            continue;
+          const int target = pucch->frame * slots_frame + pucch->ul_slot;
+          const int age = (key - target + cycle) % cycle;
+          if (age > 0 && age < cycle / 2)
+            memset(pucch, 0, sizeof(*pucch));
+        }
+      }
+      const int horizon = cell->UL_tti_req_ahead_size;
+      for (int n = 0; n < horizon; ++n) {
+        const int next=(key+n)%cycle, f=next/slots_frame, s=next%slots_frame;
+        const int idx=ul_buffer_index(f,s,slots_frame,horizon);
+        nfapi_nr_ul_tti_request_t *req=&cell->UL_tti_req_ahead[idx];
+        if (req->SFN == f && req->Slot == s) continue;
+        const int old=(req->SFN*slots_frame+req->Slot-key+cycle)%cycle;
+        if (req->n_pdus && old<cycle/2) continue;
+        req->SFN=f; req->Slot=s;
+        req->n_pdus=req->n_ulsch=req->n_ulcch=req->n_group=0;
+        const int vi=ul_buffer_index(f,s,slots_frame,size);
+        for (int beam=0;beam<num_beams;++beam)
+          memcpy(&cell->common_channels.vrb_map_UL[beam][vi*MAX_BWP_SIZE],cell->ulprbbl,sizeof(uint16_t)*MAX_BWP_SIZE);
+      }
+    }
+    previous = key; previous_cell = cell;
+  }
 
   bool wait_prach_completed = cell->num_scheduled_prach_rx >= NUM_PRACH_RX_FOR_NOISE_ESTIMATE;
   if (gNB->print_ue_stats && (wait_prach_completed || get_softmodem_params()->phy_test) && (slot == 0) && (frame & 127) == 0) {
@@ -234,12 +277,17 @@ void gNB_dlsch_ulsch_scheduler(module_id_t module_idP, const int cell_id, frame_
 
   // This schedules the DCI for Uplink and subsequently PUSCH
   start_meas(&cell->schedule_ulsch);
-  nr_schedule_ulsch(gNB, cell, frame, slot, &sched_info->UL_dci_req);
+  extern int64_t nr_b210_connected_tx_lead_us(int, int) __attribute__((weak));
+  const int64_t ul_lead = nr_b210_connected_tx_lead_us ? nr_b210_connected_tx_lead_us(frame, slot) : INT64_MAX;
+  if (ul_lead >= 20000)
+    nr_schedule_ulsch(gNB, cell, frame, slot, &sched_info->UL_dci_req);
   stop_meas(&cell->schedule_ulsch);
 
   // This schedules the DCI for Downlink and PDSCH
   start_meas(&cell->schedule_dlsch);
-  nr_schedule_ue_spec(gNB, cell, frame, slot, &sched_info->DL_req, &sched_info->TX_req);
+  const int64_t dl_lead = nr_b210_connected_tx_lead_us ? nr_b210_connected_tx_lead_us(frame, slot) : INT64_MAX;
+  if (dl_lead >= 45000)
+    nr_schedule_ue_spec(gNB, cell, frame, slot, &sched_info->DL_req, &sched_info->TX_req);
   stop_meas(&cell->schedule_dlsch);
 
   nr_schedule_pucch(gNB, cell, frame, slot);
@@ -252,6 +300,16 @@ void gNB_dlsch_ulsch_scheduler(module_id_t module_idP, const int cell_id, frame_
 #endif /* E3_AGENT */
 
   const int current_index = ul_buffer_index(frame, slot, slots_frame, cell->UL_tti_req_ahead_size);
+  // Arm the radio at grant creation, while there is still hardware lead for K1/K2.
+  extern void nr_b210_record_connected_ul(const nfapi_nr_ul_tti_request_t *) __attribute__((weak));
+  if (nr_b210_connected_rnti && nr_b210_connected_rnti() && nr_b210_record_connected_ul && slots_frame == 20) {
+    for (int delta = 1; delta < cell->UL_tti_req_ahead_size && delta <= slots_frame; ++delta) {
+      const int next = (frame * slots_frame + slot + delta) % (1024 * slots_frame);
+      const int f = next / slots_frame, s = next % slots_frame;
+      const nfapi_nr_ul_tti_request_t *req = &cell->UL_tti_req_ahead[ul_buffer_index(f,s,slots_frame,cell->UL_tti_req_ahead_size)];
+      if (req->n_pdus && req->SFN == f && req->Slot == s) nr_b210_record_connected_ul(req);
+    }
+  }
   copy_ul_tti_req(&sched_info->UL_tti_req, &cell->UL_tti_req_ahead[current_index]);
 
   nr_fill_pusch_fapi_groups(&sched_info->UL_tti_req);

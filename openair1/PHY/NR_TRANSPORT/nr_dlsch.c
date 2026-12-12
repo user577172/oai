@@ -6,6 +6,7 @@
  * \brief Top-level routines for transmission of the PDSCH 38211 v 15.2.0
  */
 
+#include "SCHED_NR/nr_rar_timing.h"
 #include "nr_dlsch.h"
 #include "nr_dci.h"
 #include "nr_sch_dmrs.h"
@@ -22,6 +23,33 @@
 #include <simde/x86/avx512.h>
 #define USE128BIT
 
+enum { B210_QPSK_BITS = 1024 };
+static _Thread_local struct { unsigned rnti, id; c16_t sym[4][B210_QPSK_BITS / 2]; } b210_qpsk;
+void nr_b210_prime_msg4_qpsk(unsigned rnti, unsigned id)
+{
+  if (!rnti || (b210_qpsk.rnti == rnti && b210_qpsk.id == id)) return;
+  uint8_t input[B210_QPSK_BITS / 8 + 16] __attribute__((aligned(32)));
+  uint32_t scrambled[B210_QPSK_BITS / 32 + 4] __attribute__((aligned(32)));
+  for (unsigned pair = 0; pair < 4; ++pair) {
+    memset(input, pair * 0x55, sizeof(input));
+    nr_codeword_scrambling(input,B210_QPSK_BITS,0,id,rnti,scrambled);
+    nr_modulation(scrambled,B210_QPSK_BITS,2,(int16_t *)b210_qpsk.sym[pair]);
+  }
+  static _Thread_local bool parity;
+  if (!parity) {
+    c16_t ref[B210_QPSK_BITS/2] __attribute__((aligned(32)));
+    for (unsigned i=0; i<B210_QPSK_BITS/8; ++i) input[i] = (uint8_t)(i*73+39);
+    nr_codeword_scrambling(input,B210_QPSK_BITS,0,id,rnti,scrambled);
+    nr_modulation(scrambled,B210_QPSK_BITS,2,(int16_t *)ref);
+    for (unsigned i=0; i<B210_QPSK_BITS/2; ++i) {
+      const unsigned pair = (input[i/4] >> (2*(i%4))) & 3;
+      if (memcmp(&ref[i], &b210_qpsk.sym[pair][i],sizeof(c16_t))) return;
+    }
+    parity=true;
+    LOG_I(PHY,"MSG4_QPSK verified=1 bits=%d\n",B210_QPSK_BITS);
+  }
+  b210_qpsk.rnti = rnti; b210_qpsk.id = id;
+}
 static void nr_pdsch_codeword_scrambling(uint8_t *in, uint32_t size, uint8_t q, uint32_t Nid, uint32_t n_RNTI, uint32_t *out)
 {
   nr_codeword_scrambling(in, size, q, Nid, n_RNTI, out);
@@ -838,6 +866,22 @@ typedef struct pdschSymbolProc_s {
   time_stats_t dlsch_precoding_stats;
 } pdschSymbolProc_t;
 
+// Modulated DM-RS prefixes for the single 24-PRB lab carrier.
+static c16_t msg4_pilots[20][14][192] __attribute__((aligned(64)));
+static int msg4_pilot_pci = -1;
+void nr_b210_prime_msg4_pilots(int pci)
+{
+  if (__atomic_load_n(&msg4_pilot_pci, __ATOMIC_ACQUIRE) >= 0) return;
+  for (int slot = 0; slot < 20; ++slot) {
+    for (int sym = 0; sym < 14; ++sym) {
+      const uint32_t *gold = nr_gold_pdsch(24, 14, pci, 0, slot, sym);
+      nr_modulation(gold, 144 * DMRS_MOD_ORDER, DMRS_MOD_ORDER, (int16_t *)msg4_pilots[slot][sym]);
+    }
+  }
+  __atomic_store_n(&msg4_pilot_pci, pci, __ATOMIC_RELEASE);
+  LOG_I(PHY, "MSG4_PILOTS pci=%d slots=20 symbols=14 prbs=24\n", pci);
+}
+
 static void nr_pdsch_symbol_processing(void *arg)
 {
   pdschSymbolProc_t *rdata = (pdschSymbolProc_t *)arg;
@@ -875,14 +919,20 @@ static void nr_pdsch_symbol_processing(void *arg)
         l_overline = l_symbol;
         l_prime = 0;
       }
+      if (rel15->dlDmrsScramblingId == __atomic_load_n(&msg4_pilot_pci, __ATOMIC_ACQUIRE) &&
+        rel15->SCID == 0 && frame_parms->N_RB_DL == 24 && frame_parms->symbols_per_slot == 14 &&
+        (unsigned)slot < 20 && n_dmrs <= 144) {
+      memcpy(mod_dmrs, msg4_pilots[slot][l_symbol], n_dmrs * sizeof(*mod_dmrs));
+    } else {
       const uint32_t *gold = nr_gold_pdsch(frame_parms->N_RB_DL,
-                                           frame_parms->symbols_per_slot,
-                                           rel15->dlDmrsScramblingId,
-                                           rel15->SCID,
-                                           slot,
-                                           l_symbol);
-      // Qm = 1 as DMRS is QPSK modulated
-      nr_modulation(gold, n_dmrs * DMRS_MOD_ORDER, DMRS_MOD_ORDER, (int16_t *)mod_dmrs);
+                                             frame_parms->symbols_per_slot,
+                                             rel15->dlDmrsScramblingId,
+                                             rel15->SCID,
+                                             slot,
+                                             l_symbol);
+        // Qm = 1 as DMRS is QPSK modulated
+        nr_modulation(gold, n_dmrs * DMRS_MOD_ORDER, DMRS_MOD_ORDER, (int16_t *)mod_dmrs);
+    }
 
     }
     uint32_t dmrs_idx = freq_alloc->first_rb;
@@ -1125,13 +1175,24 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   START_MEAS_FULL_SLOT(dlsch_scrambling_stats, slot_type, NR_DOWNLINK_SLOT);
   uint32_t scrambled_output[(encoded_length >> 5) + 4]; // modulator access by 4 bytes in some cases
   memset(scrambled_output, 0, sizeof(scrambled_output));
+      const bool short_qpsk = Qm == 2 && rel15->nrOfLayers == 1 && b210_qpsk.rnti && rel15->rnti == b210_qpsk.rnti
+                            && rel15->dataScramblingId == b210_qpsk.id && encoded_length <= B210_QPSK_BITS;
+    if (!short_qpsk)
   nr_pdsch_codeword_scrambling(input_ptr, encoded_length, 0 /* q: the only codeword */,
                                rel15->dataScramblingId, rel15->rnti, scrambled_output);
   STOP_MEAS_FULL_SLOT(dlsch_scrambling_stats, slot_type, NR_DOWNLINK_SLOT);
 
   START_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
-  const bool mapped_ok =
+  bool mapped_ok = true;
+    if (short_qpsk) {
+      for (unsigned n = 0; n < encoded_length / 2; ++n) {
+        unsigned pair = (input_ptr[n / 4] >> (2 * (n % 4))) & 3;
+        tx_layers[0][n] = b210_qpsk.sym[pair][n];
+      }
+    } else {
+      mapped_ok =
       nr_modulation_layer_mapping(scrambled_output, encoded_length, Qm, rel15->nrOfLayers, layerSz2, tx_layers);
+    }
   AssertFatal(mapped_ok, "Unsupported modulation/layer mapping for Qm %d, %d layers\n", Qm, rel15->nrOfLayers);
   STOP_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
 
@@ -1287,6 +1348,7 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
 
   int slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
   START_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT);
+  if (nr_rar_timing.active) nr_rar_timing.encoder_start = nr_rar_time_us();
   if (nr_dlsch_encoding(gNB,
                         n_dlsch,
                         dlsch_array,
@@ -1296,6 +1358,7 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
       == -1) {
     return;
   }
+  if (nr_rar_timing.active) nr_rar_timing.encoder_end = nr_rar_time_us();
   STOP_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT);
 
   unsigned char *output_ptr = output;

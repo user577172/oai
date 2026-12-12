@@ -137,6 +137,26 @@ void fh_if5_south_in(RU_t *ru, int *frame, int *tti)
           rxmeas.tv_nsec);
 }
 
+// The bounded PRACH window spans the preceding slot and slot 19. The inline
+// RU owns both frame-buffer slices while trx_read_func is executing.
+extern bool nr_b210_current_msg3(int,int) __attribute__((weak));
+static __thread bool inline_prefix;
+static __thread bool prefix_predecessor;
+static __thread int32_t *prefix_destination;
+
+bool nr_b210_prefix_predecessor(void) { return prefix_predecessor; }
+int32_t *nr_b210_prefix_destination(void) { return prefix_destination; }
+
+extern int64_t nr_b210_feedback_tick(int, int, unsigned) __attribute__((weak));
+extern int64_t nr_b210_connected_slot(int,int) __attribute__((weak));
+extern void nr_b210_retire_connected_slot(int,int,int64_t) __attribute__((weak));
+extern int nr_b210_connected_first_symbol(int,int) __attribute__((weak));
+static _Thread_local int64_t requested_msg4_feedback, requested_connected;
+static _Thread_local int connected_first_symbol;
+int nr_b210_requested_first_symbol(void) { return connected_first_symbol; }
+int64_t nr_b210_requested_connected(void) { return requested_connected; }
+int64_t nr_b210_requested_feedback(void) { return requested_msg4_feedback; }
+
 static void rx_rf(RU_t *ru, int *frame, int *slot)
 {
   RU_proc_t *proc = &ru->proc;
@@ -156,7 +176,21 @@ static void rx_rf(RU_t *ru, int *frame, int *slot)
 
   openair0_timestamp_t ts;
   unsigned int rxs;
+  const bool prefix_frame = inline_prefix && nb == 1 && fp->numerology_index == 1
+                            && fp->ofdm_symbol_size == 512 && fp->N_RB_UL == 24 && (*frame & 1);
+  prefix_predecessor = prefix_frame && *slot == 18 && nr_b210_calendar_live() && nr_b210_prach_only();
+  const bool grant_prefix = inline_prefix && nb == 1 && fp->ofdm_symbol_size == 512 && fp->N_RB_UL == 24
+                            && (*slot == 8 || *slot == 18) && samples_per_slot == 7680;
+  requested_msg4_feedback = nb == 1 && samples_per_slot == 7680 && nr_b210_feedback_tick ? nr_b210_feedback_tick(*frame,*slot,0) : 0;
+  requested_connected = nb == 1 && samples_per_slot == 7680 && nr_b210_connected_slot ? nr_b210_connected_slot(*frame,*slot) : 0;
+  connected_first_symbol = requested_connected && nr_b210_connected_first_symbol ? nr_b210_connected_first_symbol(*frame,*slot) : 0;
+  prefix_destination = (((requested_msg4_feedback || requested_connected) && *slot > 0) || (prefix_frame && *slot == 19) || grant_prefix) ? (int32_t *)rxp[0] - 512 : NULL;
   rxs = ru->rfdevice.trx_read_func(&ru->rfdevice, &ts, rxp, samples_per_slot, nb);
+  if (requested_connected && nr_b210_retire_connected_slot) nr_b210_retire_connected_slot(*frame,*slot,requested_connected);
+  requested_connected = 0;
+  requested_msg4_feedback = 0;
+  prefix_predecessor = false;
+  prefix_destination = NULL;
   proc->timestamp_rx = ts-ru->ts_offset;
 
   if (rxs != samples_per_slot)
@@ -165,7 +199,13 @@ static void rx_rf(RU_t *ru, int *frame, int *slot)
   if (proc->first_rx != 1) {
     uint32_t samples_per_slot_prev = get_samples_per_slot((*slot - 1) % fp->slots_per_frame, fp);
 
-    if (proc->timestamp_rx - old_ts != samples_per_slot_prev) {
+    const int64_t extra = (int64_t)proc->timestamp_rx - (int64_t)old_ts - samples_per_slot_prev;
+    const int64_t period = fp->samples_per_frame;
+    if (extra > 0 && nr_b210_calendar_live() && extra % period == 0) {
+      *frame = (*frame + extra / period) & 1023;
+      static unsigned jumps;
+      if (++jumps <= 4 || jumps % 128 == 0) LOG_I(PHY, "B210 RX caught up %ld frames at slot %d; skips=%u\n", (long)(extra/period), *slot, jumps);
+    } else if (extra != 0) {
       LOG_D(PHY,
             "rx_rf: rfdevice timing drift of %" PRId64 " samples (ts_off %" PRId64 ")\n",
             proc->timestamp_rx - old_ts - samples_per_slot_prev,
@@ -654,9 +694,17 @@ void *ru_thread(void *param)
   RC.ru_mask &= ~(1<<ru->idx);
   pthread_cond_signal(&RC.ru_cond);
   pthread_mutex_unlock(&RC.ru_mutex);
+  if (getenv("OAI_B210_PLAN_RAR")) {
+    struct sched_param param = {0};
+    const int err = pthread_setschedparam(pthread_self(), SCHED_OTHER, &param);
+    LOG_I(PHY,"B210 lab RU fair scheduler rc=%d\n",err);
+  }
   wait_sync("ru_thread");
 
   // Start RF device if any
+  const char *prach_only = getenv("OAI_B210_PRACH_FIRST");
+  if (prach_only && strcmp(prach_only, "1") == 0 && ru->rfdevice.type == USRP_B200_DEV && ru->num_gNB == 1)
+    nr_b210_set_prach_only(true);
   if (ru->start_rf) {
     ret = ru->start_rf(ru);
     AssertFatal(ret == 0, "RU %u: start_rf() ret %d: cannot start RF device\n", ru->idx, ret);
@@ -678,9 +726,33 @@ void *ru_thread(void *param)
 
   const char *inline_option = getenv("OAI_B210_INLINE_L1");
   const bool inline_l1 = inline_option && strcmp(inline_option, "1") == 0;
+  const bool trace_msg3 = inline_l1 && getenv("OAI_B210_MSG3_RX") != NULL;
+  if (trace_msg3 && ru->rfdevice.type == USRP_B200_DEV && ru->num_gNB == 1 && getenv("OAI_B210_EARLY_MSG3_FFT")) {
+    extern void nr_b210_configure_msg3_fft(RU_t *);
+    nr_b210_configure_msg3_fft(ru);
+  }
+  unsigned msg3_rx_reports = 0;
+  int64_t io_sum = 0, front_sum = 0, l1_sum = 0, mac_sum = 0;
+  unsigned phase_slots = 0;
+  const char *prach_option = getenv("OAI_B210_PARALLEL_PRACH");
+  const bool parallel_prach = inline_l1 && prach_option && strcmp(prach_option, "1") == 0;
+  const char *profile = getenv("OAI_B210_INDEX98_RX");
+  const bool periodic_rach = inline_l1 && profile && strcmp(profile, "1") == 0;
+  prach_item_t index98_template = {0};
+  unsigned recovered_occasions = 0;
+  inline_prefix = inline_l1 && getenv("OAI_B210_BASELINE_QUEUE") == NULL;
   if (inline_l1) {
     AssertFatal(ru->rfdevice.type == USRP_B200_DEV && !IS_SOFTMODEM_RFSIM && !usrp_tx_thread && ru->num_gNB == 1,
                 "Inline L1 requires one local B2xx gNB and synchronous TX\n");
+    if (getenv("OAI_B210_RA_WORKERS")) {
+      cpu_set_t cores;
+      CPU_ZERO(&cores);
+      CPU_SET(3, &cores);
+      const struct sched_param priority = {.sched_priority = 5};
+      const int affinity = pthread_setaffinity_np(pthread_self(), sizeof(cores), &cores);
+      const int policy = affinity ? affinity : pthread_setschedparam(pthread_self(), SCHED_RR, &priority);
+      LOG_I(PHY, "B210 RA workers RU core=3 affinity_rc=%d rr_rc=%d\n", affinity, policy);
+    }
     LOG_I(PHY, "B210 inline L1 active on CPU %d\n", sched_getcpu());
   }
   // This is a forever while loop, it loops over subframes which are scheduled by incoming samples from HW devices
@@ -696,6 +768,13 @@ void *ru_thread(void *param)
       slot++;
     }
 
+    extern int nr_b210_direct4_ru_skip(void) __attribute__((weak));
+    const int skip4 = nr_b210_direct4_ru_skip ? nr_b210_direct4_ru_skip() : 0;
+    if (skip4) {
+      const int resume = (frame * fp->slots_per_frame + slot + skip4) % (1024 * fp->slots_per_frame);
+      frame = resume / fp->slots_per_frame; slot = resume % fp->slots_per_frame;
+      proc->timestamp_rx += skip4 * INT64_C(7680);
+    }
     // pretend we have 1 iq sample per slot
     // and so slots_per_frame * 100 iq samples per second (1 frame being 10ms)
     time_manager_iq_samples(1, fp->slots_per_frame * 100);
@@ -704,7 +783,15 @@ void *ru_thread(void *param)
     LOG_D(PHY,"[RU_thread] read data: frame_rx = %d, tti_rx = %d\n", frame, slot);
 
     AssertFatal(ru->fh_south_in, "No fronthaul interface at south port");
+    const bool phase = trace_msg3 && !nr_b210_prach_only();
+    struct timespec tphase;
+    int64_t i0 = 0, i1 = 0, i2 = 0;
+    if (phase) { clock_gettime(CLOCK_MONOTONIC, &tphase); i0 = (int64_t)tphase.tv_sec*1000000 + tphase.tv_nsec/1000; }
+    extern void nr_b210_ready_stage(int) __attribute__((weak));
+    if (nr_b210_ready_stage) nr_b210_ready_stage(1);
     ru->fh_south_in(ru, &frame, &slot);
+    if (nr_b210_ready_stage) nr_b210_ready_stage(2);
+    if (phase) { clock_gettime(CLOCK_MONOTONIC, &tphase); i1 = (int64_t)tphase.tv_sec*1000000 + tphase.tv_nsec/1000; }
 
     if (initial_wait == 1 && proc->frame_rx < 300) {
       if (proc->frame_rx > 0 && ((proc->frame_rx % 100) == 0) && proc->tti_rx == 0) {
@@ -721,11 +808,9 @@ void *ru_thread(void *param)
         reset_meas(&ru->rx_fhaul);
         reset_meas(&ru->tx_fhaul);
     }
-    proc->timestamp_tx = proc->timestamp_rx;
-    for (int i = proc->tti_rx; i < proc->tti_rx + ru->sl_ahead; i++)
-      proc->timestamp_tx += get_samples_per_slot(i % fp->slots_per_frame, fp);
+    proc->timestamp_tx = proc->timestamp_rx + get_samples_slot_duration(fp, proc->tti_rx, ru->sl_ahead);
     proc->tti_tx = (proc->tti_rx + ru->sl_ahead) % fp->slots_per_frame;
-    proc->frame_tx = proc->tti_rx > proc->tti_tx ? (proc->frame_rx + 1) & 1023 : proc->frame_rx;
+    proc->frame_tx = (proc->frame_rx + (proc->tti_rx + ru->sl_ahead) / fp->slots_per_frame) & 1023;
     LOG_D(PHY,
           "AFTER fh_south_in - SFN/SL:%d%d RU->proc[RX:%d.%d TX:%d.%d] RC.gNB[0]:[RX:%d%d TX(SFN):%d]\n",
           frame,
@@ -742,30 +827,88 @@ void *ru_thread(void *param)
       proc->frame_tx = (proc->frame_tx + proc->frame_offset) & 1023;
 
     // do RX front-end processing (frequency-shift, dft) if needed
+    int saved_policy = SCHED_OTHER;
+    struct sched_param saved_param = {0};
+    bool msg3_priority = false;
+    if (inline_l1 && nr_b210_current_msg3 && nr_b210_current_msg3(proc->frame_rx,proc->tti_rx)
+        && nr_b210_rx_valid() && !pthread_getschedparam(pthread_self(),&saved_policy,&saved_param)) {
+      struct sched_param prio = {.sched_priority = 46};
+      msg3_priority = pthread_setschedparam(pthread_self(),SCHED_FIFO,&prio) == 0;
+    }
     int slot_type = nr_slot_select(&ru->config, proc->frame_rx, proc->tti_rx);
     if (slot_type == NR_UPLINK_SLOT || slot_type == NR_MIXED_SLOT) {
       if (!inline_l1 && !wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, proc->frame_rx, proc->tti_rx))
         break; // nothing to wait for: we have to stop
       if (ru->feprx) {
-        ru->feprx(ru,proc->tti_rx);
-        LOG_D(NR_PHY, "Setting %d.%d (%d) to busy\n", proc->frame_rx, proc->tti_rx, proc->tti_rx % RU_RX_SLOT_DEPTH);
-        //LOG_M("rxdata.m","rxs",ru->common.rxdata[0],1228800,1,1);
-        LOG_D(PHY,"RU proc: frame_rx = %d, tti_rx = %d\n", proc->frame_rx, proc->tti_rx);
-        gNBscopeCopy(gNB,
-                     gNBRxdataF,
-                     ru->common.rxdataF[0],
-                     sizeof(c16_t),
-                     1,
-                     gNB->frame_parms.samples_per_slot_wCP,
-                     proc->tti_rx * gNB->frame_parms.samples_per_slot_wCP);
+        if (!nr_b210_prach_only() && nr_b210_rx_valid() && !nr_b210_idle_ul(proc->frame_rx, proc->tti_rx)) {
+          ru->feprx(ru,proc->tti_rx);
+          LOG_D(NR_PHY, "Setting %d.%d (%d) to busy\n", proc->frame_rx, proc->tti_rx, proc->tti_rx % RU_RX_SLOT_DEPTH);
+          //LOG_M("rxdata.m","rxs",ru->common.rxdata[0],1228800,1,1);
+          LOG_D(PHY,"RU proc: frame_rx = %d, tti_rx = %d\n", proc->frame_rx, proc->tti_rx);
+          gNBscopeCopy(gNB,
+                       gNBRxdataF,
+                       ru->common.rxdataF[0],
+                       sizeof(c16_t),
+                       1,
+                       gNB->frame_parms.samples_per_slot_wCP,
+                       proc->tti_rx * gNB->frame_parms.samples_per_slot_wCP);
+        }
 
-        // Do PRACH RU processing
+        // In the windowed lab profile these are the Msg3 grant and HARQ UL slots.
+      if (trace_msg3 && !nr_b210_prach_only() && (proc->tti_rx == 8 || proc->tti_rx == 18)) {
+        if (msg3_rx_reports++ < 256)
+          LOG_I(NR_PHY, "B210_UL_RX frame=%d slot=%d tick=%ld full=%d\n", proc->frame_rx, proc->tti_rx,
+                (long)proc->timestamp_rx, nr_b210_rx_valid());
+      }
+      // Do PRACH RU processing
         fsn_t now = {.f = proc->frame_rx, .s = proc->tti_rx, .mu = fp->numerology_index};
         prach_item_t p;
-        while (get_next_nr_prach(&gNB->prach_ru_queue, &now, &p)) {
+        bool processed_occasion = false;
+      for (;;) {
+        if (get_next_nr_prach(&gNB->prach_ru_queue, &now, &p)) {
+          if (periodic_rach && (p.frame & 1) && p.slot == 19 && p.nb_rx == 1 && p.num_slots == 1) {
+            // The static SIB1 config repeats this receive geometry every 20 ms.
+            // Capture only the unused descriptor, never the samples or a result.
+            index98_template = p;
+            index98_template.prach_buf = NULL;
+          }
+        } else if (!processed_occasion && index98_template.nb_rx && (now.f & 1) && now.s == 19 &&
+                   nr_b210_calendar_live() && nr_b210_prach_only() && nr_b210_rx_valid()) {
+          // A hardware-time jump can skip the MAC tick that would have queued
+          // this occasion. Correlate fresh samples at the new radio frame.
+          p = index98_template;
+          p.frame = now.f;
+          p.prach_buf = calloc_or_fail(p.nb_rx, sizeof(*p.prach_buf));
+          if (++recovered_occasions <= 3)
+            LOG_I(PHY, "B210 periodic PRACH RX %d.%d\n", now.f, now.s);
+        } else {
+          break;
+        }
+        processed_occasion = true;
+          if (!nr_b210_rx_valid()) {
+            int begin, end;
+            if (!nr_b210_prach_only() || !nr_b210_slice_bounds(&begin, &end) ||
+                !nr_prach_in_slice(&p, ru->nr_frame_parms, ru->N_TA_offset, begin, end))
+              { free_nr_prach_entry(&p); continue; }
+          }
+          nr_b210_save_trace(&p);
+        struct timespec ru_clock;
+        if (p.packet_clock[1]) {
+          clock_gettime(CLOCK_MONOTONIC, &ru_clock);
+          p.ru_begin_us = (int64_t)ru_clock.tv_sec * 1000000 + ru_clock.tv_nsec / 1000;
+        }
           // need to extract RACH data for later processing by rx_nr_prach()
-          rx_nr_prach_ru(&p, ru->common.rxdata, ru->nr_frame_parms, ru->N_TA_offset, gNB->enable_analog_das);
-          bool success = spsc_q_put(&gNB->prach_l1rx_queue, &p, sizeof(p));
+          if (parallel_prach && nr_b210_calendar_live() && nr_b210_prach_only() && p.nb_rx == 1
+              && p.pdu.num_prach_ocas > 1 && p.pdu.num_prach_ocas <= NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX) {
+            rx_nr_prach_parallel(&p, ru);
+          } else {
+            rx_nr_prach_ru(&p, ru->common.rxdata, ru->nr_frame_parms, ru->N_TA_offset, gNB->enable_analog_das);
+          }
+          if (p.packet_clock[1]) {
+          clock_gettime(CLOCK_MONOTONIC, &ru_clock);
+          p.ru_end_us = (int64_t)ru_clock.tv_sec * 1000000 + ru_clock.tv_nsec / 1000;
+        }
+        bool success = spsc_q_put(&gNB->prach_l1rx_queue, &p, sizeof(p));
           // assume prach_l1rx_queue never full: prach_ru_queue filled at
           // constant pace, but prach_l1rx_queue emptied as fast as possible,
           // see rx_func()
@@ -781,7 +924,21 @@ void *ru_thread(void *param)
                                          .slot_rx = proc->tti_rx,
                                          .timestamp_tx = proc->timestamp_tx};
     if (inline_l1) {
+      if (phase) { clock_gettime(CLOCK_MONOTONIC, &tphase); i2 = (int64_t)tphase.tv_sec*1000000 + tphase.tv_nsec/1000; }
+      if (nr_b210_ready_stage) nr_b210_ready_stage(3);
       nr_run_inline_slot(&tick);
+      if (nr_b210_ready_stage) nr_b210_ready_stage(0);
+      if (msg3_priority) pthread_setschedparam(pthread_self(),saved_policy,&saved_param);
+      if (phase) {
+        clock_gettime(CLOCK_MONOTONIC, &tphase);
+        io_sum += i1-i0; front_sum += i2-i1;
+        l1_sum += (int64_t)tphase.tv_sec*1000000 + tphase.tv_nsec/1000-i2;
+        mac_sum += nr_b210_slot_mac_us(); ++phase_slots;
+        if (proc->tti_rx == 8 || proc->tti_rx == 18) {
+          if (msg3_rx_reports <= 256) LOG_I(NR_PHY, "RU_PHASE rx=%d.%d slots=%u io_us=%ld front_us=%ld l1_us=%ld mac_in_l1_us=%ld\n",proc->frame_rx,proc->tti_rx,phase_slots,(long)io_sum,(long)front_sum,(long)l1_sum,(long)mac_sum);
+          io_sum=front_sum=l1_sum=mac_sum=0; phase_slots=0;
+        }
+      } else { io_sum=front_sum=l1_sum=mac_sum=0; phase_slots=0; }
     } else {
       notifiedFIFO_elt_t *resTx = newNotifiedFIFO_elt(sizeof(tick), 0, &gNB->L1_tx_out, NULL);
       resTx->key = proc->tti_tx;

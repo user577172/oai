@@ -36,11 +36,32 @@ void L1_nr_prach_procedures(PHY_VARS_gNB *gNB, prach_item_t *prach_id, nfapi_nr_
     // comment FK: the standard 38.211 section 5.3.2 has one extra term +14*N_RA_slot. This is because there prachStartSymbol is
     // given wrt to start of the 15kHz slot or 60kHz slot. Here we work slot based, so this function is anyway only called in slots
     // where there is PRACH. Its up to the MAC to schedule another PRACH PDU in the case there are there N_RA_slot \in {0,1}.
-    rx_prach_out_t res = rx_nr_prach(prach_id, prach_oc);
+    struct timespec enter = {0};
+    if (!prach_id->parallel_results && prach_id->packet_clock[1])
+      clock_gettime(CLOCK_MONOTONIC, &enter);
+    const rx_prach_out_t res = prach_id->parallel_results ? prach_id->occasions[prach_oc].result : rx_nr_prach(prach_id, prach_oc);
+    int64_t enter_us = prach_id->parallel_results ? prach_id->occasions[prach_oc].enter_us : (int64_t)enter.tv_sec * 1000000 + enter.tv_nsec / 1000;
     const bool prach_noise_ready = gNB->prach_energy_counter == NUM_PRACH_RX_FOR_NOISE_ESTIMATE;
     const bool prach_above_threshold = res.max_preamble_energy > gNB->measurements.prach_I0 + gNB->prach_thres;
     const bool prach_ind_has_space = rach_ind->number_of_pdus < MAX_NUM_NR_RX_RACH_PDUS;
     const bool prach_accepted = prach_noise_ready && prach_above_threshold && prach_ind_has_space;
+    extern void nr_b210_preamble_window(int64_t, int, int) __attribute__((weak));
+    extern void nr_b210_plan_detect(int64_t,int,int,int) __attribute__((weak));
+    if (prach_accepted && !prach_oc && !prachStartSymbol && prach_id->packet_clock[1] && nr_b210_plan_detect)
+      nr_b210_plan_detect(prach_id->packet_clock[0],res.max_preamble,res.max_preamble_delay,res.max_preamble_energy);
+    extern void nr_b210_learn_ro0(int,int) __attribute__((weak));
+    if (prach_accepted && !prach_oc && !prachStartSymbol && prach_id->packet_clock[1] && nr_b210_learn_ro0)
+      nr_b210_learn_ro0(res.max_preamble,res.max_preamble_delay);
+    if (prach_accepted && prach_id->packet_clock[1] && nr_b210_preamble_window)
+      nr_b210_preamble_window(prach_id->packet_clock[0], frame, slot);
+    static _Thread_local unsigned traced;
+    if (prach_id->packet_clock[1] && (prach_accepted || (++traced % 32 == 1))) {
+      struct timespec t;
+      clock_gettime(CLOCK_MONOTONIC, &t);
+      const long report_us = t.tv_sec * 1000000L + t.tv_nsec / 1000;
+      const long detect_us = prach_id->parallel_results ? prach_id->occasions[prach_oc].detect_us : report_us;
+      LOG_I(NR_PHY,"RA_TIME rx=%d.%d tick=%ld first_us=%ld last_us=%ld detect_us=%ld accepted=%d rapid=%d enter_us=%ld occasion=%d symbol=%d energy10=%d noise10=%d threshold10=%d noise_ready=%d ru_begin_us=%ld ru_end_us=%ld request_us=%ld copied_us=%ld parallel=%d report_us=%ld\n",frame,slot,(long)prach_id->packet_clock[0],(long)prach_id->packet_clock[1],(long)prach_id->packet_clock[2],detect_us,prach_accepted,res.max_preamble,(long)enter_us, prach_oc, prachStartSymbol, res.max_preamble_energy, gNB->measurements.prach_I0, gNB->prach_thres, prach_noise_ready, (long)prach_id->ru_begin_us, (long)prach_id->ru_end_us,(long)prach_id->packet_clock[3],(long)prach_id->packet_clock[4],prach_id->parallel_results,report_us);
+    }
     LOG_D(NR_PHY,
           "[RAPROC] %d.%d occasion %d symbol %u format %u sequence-length %d N_ZC %d PRACH-SCS %d UL-mu %d NCS %u "
           "RAPID %u energy %d.%d dB I0 %d.%d dB threshold %d.%d dB raw-delay %u TA %u "

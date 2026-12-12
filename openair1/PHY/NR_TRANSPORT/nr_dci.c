@@ -8,6 +8,7 @@
 
 
 #include "nr_dci.h"
+#include "PHY/MODULATION/phy_ofdm_mod.h"
 #include "nr_dlsch.h"
 #include "nr_sch_dmrs.h"
 #include "PHY/MODULATION/nr_modulation.h"
@@ -17,6 +18,21 @@
 //#define DEBUG_PDCCH_DMRS
 //#define DEBUG_DCI
 //#define DEBUG_CHANNEL_CODING
+
+// Modulated control-channel pilots on the initial 24-PRB carrier.
+static c16_t b210_pdcch_dmrs[20][14][80] __attribute__((aligned(32)));
+static int b210_pdcch_id = -1;
+void nr_b210_prime_pdcch_dmrs(int pci)
+{
+  if (__atomic_load_n(&b210_pdcch_id, __ATOMIC_ACQUIRE) >= 0) return;
+  for (int slot = 0; slot < 20; ++slot) {
+    for (int sym = 0; sym < 14; ++sym) {
+      const uint32_t *gold = nr_gold_pdcch(24, 14, pci, slot, sym);
+      nr_modulation(gold, 144, DMRS_MOD_ORDER, (int16_t *)b210_pdcch_dmrs[slot][sym]);
+    }
+  }
+  __atomic_store_n(&b210_pdcch_id, pci, __ATOMIC_RELEASE);
+}
 
 static void nr_pdcch_scrambling(uint32_t *in, uint32_t size, uint32_t Nid, uint32_t scrambling_RNTI, uint32_t *out)
 {
@@ -51,11 +67,11 @@ static inline bool prb_marked(const uint64_t *prb_mask, int prb)
   return (prb_mask[prb >> 6] >> (prb & 63)) & 0x1;
 }
 
-void nr_generate_dci(PHY_VARS_gNB *gNB,
+static void generate_control(PHY_VARS_gNB *gNB,
                      const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu_rel15,
                      NR_DL_FRAME_PARMS *frame_parms,
                      int slot,
-                     int prb_mask_words)
+                     int prb_mask_words, c16_t *private_grid, bool beam_only)
 {
   /* DCIs in one PDU can go to different antenna ports (dci_spatial_stream_index below), so
      the mask is per port: rotating them all on port 0 would leave the others unrotated and
@@ -108,7 +124,7 @@ void nr_generate_dci(PHY_VARS_gNB *gNB,
                                                           beam_id,
                                                           get_dci_ant_port_index(&pdcch_pdu_rel15->param_v4, d));
 
-    beam_index_allocation(beam_id,
+    if (!private_grid) beam_index_allocation(beam_id,
                           dci_spatial_stream_index,
                           1, // Only one antenna port for DCI
                           frame_parms->symbols_per_slot,
@@ -116,6 +132,7 @@ void nr_generate_dci(PHY_VARS_gNB *gNB,
                           symb_bitmap,
                           frame_parms->nb_antennas_tx,
                           gNB->common_vars.beam_id);
+    if (beam_only) return;
 
     LOG_D(NR_PHY_DCI, "pdcch: Coreset rb_offset %d, nb_rb %d BWP Start %d\n", rb_offset, n_rb, pdcch_pdu_rel15->BWPStart);
     LOG_D(NR_PHY_DCI,
@@ -145,7 +162,11 @@ void nr_generate_dci(PHY_VARS_gNB *gNB,
     /// DMRS QPSK modulation
     for (int symb = cset_start_symb; symb < cset_start_symb + pdcch_pdu_rel15->DurationSymbols; symb++) {
       const uint32_t *gold = nr_gold_pdcch(frame_parms->N_RB_DL, frame_parms->symbols_per_slot, dci_pdu->ScramblingId, slot, symb);
-      nr_modulation(gold, dmrs_length, DMRS_MOD_ORDER, (int16_t *)mod_dmrs[symb]); // Qm = 2 as DMRS is QPSK modulated
+      if (frame_parms->N_RB_DL == 24 && frame_parms->symbols_per_slot == 14 && slot < 20
+          && dmrs_length <= 144 && dci_pdu->ScramblingId == __atomic_load_n(&b210_pdcch_id,__ATOMIC_ACQUIRE))
+        memcpy(mod_dmrs[symb], b210_pdcch_dmrs[slot][symb], (dmrs_length / 2) * sizeof(c16_t));
+      else
+        nr_modulation(gold, dmrs_length, DMRS_MOD_ORDER, (int16_t *)mod_dmrs[symb]); // Qm = 2 as DMRS is QPSK modulated
 
 #ifdef DEBUG_PDCCH_DMRS
       if(dci_pdu->RNTI!=0xFFFF) {
@@ -204,7 +225,7 @@ void nr_generate_dci(PHY_VARS_gNB *gNB,
 
     /// Resource mapping
     uint16_t amp = gNB->TX_AMP;
-    c16_t *txdataF = gNB->common_vars.txdataF[dci_spatial_stream_index];
+    c16_t *txdataF = private_grid ? private_grid : gNB->common_vars.txdataF[dci_spatial_stream_index];
 
     int num_regs = dci_pdu->AggregationLevel * NR_NB_REG_PER_CCE / pdcch_pdu_rel15->DurationSymbols;
     /*Mapping the encoded DCI along with the DMRS */
@@ -266,7 +287,7 @@ void nr_generate_dci(PHY_VARS_gNB *gNB,
 
   const int symb_offset = (slot % frame_parms->slots_per_subframe) * frame_parms->symbols_per_slot;
   for (int ant = 0; ant < n_ant_mask; ant++) {
-    c16_t *txdataF = gNB->common_vars.txdataF[ant];
+    c16_t *txdataF = private_grid ? private_grid : gNB->common_vars.txdataF[ant];
     for (int symbol = pdcch_pdu_rel15->StartSymbolIndex;
          symbol < pdcch_pdu_rel15->StartSymbolIndex + pdcch_pdu_rel15->DurationSymbols;
          symbol++) {
@@ -286,4 +307,108 @@ void nr_generate_dci(PHY_VARS_gNB *gNB,
       }
     }
   }
+}
+
+void nr_generate_dci(PHY_VARS_gNB *g, const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *p, NR_DL_FRAME_PARMS *fp, int slot, int words)
+{ generate_control(g,p,fp,slot,words,NULL,false); }
+
+/* Use the last real short grant only as a prediction. The MAC's complete
+ * active DCI, CORESET and beam configuration must match before reuse. */
+typedef nfapi_nr_dl_tti_pdcch_pdu_rel15_t ctrl_pdu_t;
+static pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
+static ctrl_pdu_t learned_ctrl, prepared_ctrl;
+static int learned_slot = -1, prepared_slots[2] = {-1,-1};
+static PHY_VARS_gNB *learned_gnb, *prepared_gnb, *job_gnb;
+static unsigned job_rnti;
+static bool job_busy;
+static c16_t prepared_grid[2][2*512] __attribute__((aligned(64)));
+static int32_t prepared_wave[2][2*600] __attribute__((aligned(64)));
+static _Thread_local struct { PHY_VARS_gNB *g; unsigned rnti; int slot, n, symbols; int32_t wave[1200]; } selected;
+
+void render_control_wave(const NR_DL_FRAME_PARMS *fp,const c16_t *grid,int nsym,int32_t *wave)
+{
+    int off = 0;
+    for (int s=0; s<nsym; ++s) {
+      c16_t shifted[512] __attribute__((aligned(64))) = {0};
+      fftshift_inverse(grid+s*512, shifted, 288, 512);
+      const int cp = s ? fp->nb_prefix_samples : fp->nb_prefix_samples0;
+      PHY_ofdm_mod((const int *)shifted,wave+off,512,1,cp,CYCLIC_PREFIX);
+      off += 512+cp;
+    }
+}
+
+static void prepare_control_job(void *unused)
+{
+  pthread_mutex_lock(&ctrl_lock);
+  PHY_VARS_gNB *g = job_gnb;
+  const NR_DL_FRAME_PARMS *fp = &g->frame_parms;
+  prepared_ctrl = learned_ctrl;
+  if (prepared_ctrl.dci_pdu[0].ScramblingRNTI == prepared_ctrl.dci_pdu[0].RNTI)
+    prepared_ctrl.dci_pdu[0].ScramblingRNTI = job_rnti;
+  prepared_ctrl.dci_pdu[0].RNTI = job_rnti;
+  for (int i=0; i<2; ++i) {
+    const int slot = (learned_slot + 10*i) % 20;
+    c16_t *grid = prepared_grid[i];
+    memset(grid, 0, sizeof(prepared_grid[i]));
+    generate_control(g,&prepared_ctrl,&g->frame_parms,slot,1,grid,false);
+    render_control_wave(fp,grid,prepared_ctrl.DurationSymbols,prepared_wave[i]);
+    prepared_slots[i] = slot;
+  }
+  prepared_gnb = g;
+  job_busy = false;
+  pthread_mutex_unlock(&ctrl_lock);
+}
+
+void nr_msg4_prepare_control(PHY_VARS_gNB *g, unsigned rnti)
+{
+  if (pthread_mutex_trylock(&ctrl_lock)) return;
+  bool launch = !job_busy && learned_gnb == g && learned_slot >= 0 &&
+                !(prepared_gnb == g && prepared_ctrl.dci_pdu[0].RNTI == rnti);
+  if (launch) { job_gnb = g; job_rnti = rnti; job_busy = true; }
+  pthread_mutex_unlock(&ctrl_lock);
+  if (launch) pushTpool(&g->threadPool,(task_t){.func=prepare_control_job,.args=NULL});
+}
+
+bool nr_msg4_use_control(PHY_VARS_gNB *g, const ctrl_pdu_t *p, int slot)
+{
+  selected.g = NULL;
+  NR_DL_FRAME_PARMS *fp = &g->frame_parms;
+  if (fp->N_RB_DL!=24 || fp->numerology_index!=1 || fp->ofdm_symbol_size!=512 || fp->Ncp ||
+      fp->nb_antennas_tx!=1 || g->enable_analog_das || fp->nb_prefix_samples0>88 || fp->nb_prefix_samples>88 ||
+      p->numDlDci!=1 || p->StartSymbolIndex || !p->DurationSymbols || p->DurationSymbols>2 ||
+      pthread_mutex_trylock(&ctrl_lock)) return false;
+  int i = slot == prepared_slots[0] ? 0 : slot == prepared_slots[1] ? 1 : -1;
+  bool hit = i>=0 && prepared_gnb==g && !memcmp(p,&prepared_ctrl,offsetof(ctrl_pdu_t,dci_pdu)) &&
+             !memcmp(p->dci_pdu,prepared_ctrl.dci_pdu,sizeof(p->dci_pdu[0])) &&
+             !memcmp(&p->param_v4,&prepared_ctrl.param_v4,sizeof(p->param_v4));
+  if (hit) {
+    memcpy(g->common_vars.txdataF[0],prepared_grid[i],512*p->DurationSymbols*sizeof(c16_t));
+    selected.symbols = p->DurationSymbols;
+    selected.n = (512+fp->nb_prefix_samples0)+(p->DurationSymbols-1)*(512+fp->nb_prefix_samples);
+    memcpy(selected.wave,prepared_wave[i],selected.n*sizeof(int32_t));
+    selected.rnti=p->dci_pdu[0].RNTI; selected.slot=slot; selected.g=g;
+  }
+  memcpy(&learned_ctrl,p,offsetof(ctrl_pdu_t,dci_pdu));
+  learned_ctrl.dci_pdu[0]=p->dci_pdu[0]; learned_ctrl.param_v4=p->param_v4;
+  learned_slot = slot; learned_gnb = g;
+  pthread_mutex_unlock(&ctrl_lock);
+  if (hit) generate_control(g,p,fp,slot,1,NULL,true);
+  return hit;
+}
+
+int32_t *nr_msg4_live_control_buffer(PHY_VARS_gNB *g,unsigned rnti,int slot,int nsym)
+{
+  const NR_DL_FRAME_PARMS *fp=&g->frame_parms;
+  if (fp->nb_antennas_tx!=1 || fp->N_RB_DL!=24 || fp->numerology_index!=1 || fp->ofdm_symbol_size!=512 || fp->Ncp ||
+      nsym<1 || nsym>2 || fp->nb_prefix_samples0>88 || fp->nb_prefix_samples>88) return NULL;
+  selected.g=g; selected.rnti=rnti; selected.slot=slot; selected.symbols=nsym;
+  selected.n=nsym*(512+fp->nb_prefix_samples)+fp->nb_prefix_samples0-fp->nb_prefix_samples;
+  return selected.wave;
+}
+int nr_msg4_copy_control_wave(PHY_VARS_gNB *g, unsigned rnti, int slot, int32_t *out)
+{
+  if (selected.g != g || selected.rnti != rnti || selected.slot != slot) return 0;
+  memcpy(out,selected.wave,selected.n*sizeof(*out));
+  selected.g=NULL;
+  return selected.symbols;
 }

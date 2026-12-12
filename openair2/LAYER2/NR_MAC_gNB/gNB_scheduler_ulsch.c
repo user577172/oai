@@ -7,6 +7,7 @@
  */
 
 
+#include "common/utils/b210_ra_time.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
 #include "executables/softmodem-common.h"
 #include "common/utils/nr/nr_common.h"
@@ -439,6 +440,9 @@ static int nr_process_mac_pdu(gNB_MAC_INST *nrmac,
     uint8_t lcid = 0;
 
     uint16_t mac_subheader_len = decode_ul_mac_sub_pdu_header(pduP, &lcid, &mac_len);
+    if (UE->b210_setup_state != B210_SETUP_IDLE)
+      LOG_I(NR_MAC, "CONNECTED_UL_MAC rx=%d.%d rnti=%04x pid=%d lcid=%u bytes=%u remaining=%u\n",
+            frameP, slot, UE->rnti, harq_pid, lcid, mac_len, pdu_len);
     // Check for valid PDU
     if (mac_subheader_len + mac_len > pdu_len) {
       LOG_E(NR_MAC,
@@ -516,6 +520,11 @@ static int nr_process_mac_pdu(gNB_MAC_INST *nrmac,
         if (!srbc || srbc->suspended) {
           LOG_I(NR_MAC, "RNTI %04x LCID %d: ignoring %d bytes\n", UE->rnti, lcid, mac_len);
         } else {
+          if (lcid == UL_SCH_LCID_SRB1 && UE->b210_setup_state != B210_SETUP_IDLE) {
+            nr_b210_ack_initial_setup(cell, UE);
+            UE->b210_setup_state = B210_SETUP_NAS;
+            LOG_I(NR_MAC, "CONNECTED_SRB1 rx=%d.%d rnti=%04x bytes=%d\n", frameP,slot,UE->rnti,mac_len);
+          }
           nr_rlc_data_ind_t ind = {.ch = lcid, .buf = pduP + mac_subheader_len, .len = mac_len};
           data_ind[num_data_ind++] = ind;
           DevAssert(num_data_ind < MAX_NUM_DATA_IND);
@@ -540,6 +549,8 @@ static int nr_process_mac_pdu(gNB_MAC_INST *nrmac,
         if (!c || c->suspended) {
           LOG_I(NR_MAC, "RNTI %04x LCID %d: ignoring %d bytes\n", UE->rnti, lcid, mac_len);
         } else {
+          if (UE->b210_setup_state == B210_SETUP_NAS)
+            UE->b210_setup_state = B210_SETUP_IDLE;
           UE->mac_stats.ul.total_sdu_bytes += mac_len;
           UE->mac_stats.ul.lc_bytes[lcid] += mac_len;
 
@@ -726,6 +737,12 @@ static void handle_nr_ul_harq(nr_cell_sched_t *cell, NR_UE_info_t *UE, rnti_t rn
 
 static void handle_msg3_failed_rx(gNB_MAC_INST *mac, NR_RA_t *ra, rnti_t rnti, int harq_round_max)
 {
+  if (ra->b210_msg3_deadline_us && b210_ra_clock(CLOCK_MONOTONIC) > ra->b210_msg3_deadline_us) {
+    LOG_W(NR_MAC, "RA_AIR_CRC_EXPIRED tc=%04x grant=%d.%d late_us=%ld\n", rnti, ra->Msg3_frame, ra->Msg3_slot,
+          (long)(b210_ra_clock(CLOCK_MONOTONIC) - ra->b210_msg3_deadline_us));
+    nr_release_ra_UE(mac, rnti);
+    return;
+  }
   if (ra->msg3_round >= harq_round_max - 1) {
     LOG_W(NR_MAC, "UE %04x RA failed at state %s (Reached msg3 max harq rounds)\n", rnti, nrra_text[ra->ra_state]);
     nr_release_ra_UE(mac, rnti);
@@ -737,6 +754,30 @@ static void handle_msg3_failed_rx(gNB_MAC_INST *mac, NR_RA_t *ra, rnti_t rnti, i
   ra->ra_state = nrRA_Msg3_retransmission;
 }
 
+// The inline RU is the sole owner; the actual CCCH is kept only across one
+// synchronous TX call. Never hold a pointer to the decoder buffer or to the UE.
+static _Thread_local struct {
+  gNB_MAC_INST *mac;
+  nr_cell_sched_t *cell;
+  unsigned rnti;
+  int frame, slot, harq;
+  uint8_t pdu[10];
+  unsigned length;
+} direct_ccch;
+static _Thread_local unsigned direct4_gate;
+unsigned nr_b210_direct4_gate(void) { return direct4_gate; }
+bool nr_b210_direct4_held(unsigned id) { return id && direct_ccch.rnti == id; }
+void nr_b210_flush_direct4(unsigned id)
+{
+  if (!nr_b210_direct4_held(id)) return;
+  direct_ccch.rnti = 0;
+  gNB_MAC_INST *mac = direct_ccch.mac;
+  NR_SCHED_LOCK(&mac->sched_lock);
+  NR_UE_info_t *ue = find_ra_UE(&mac->UE_info, id);
+  if (ue) nr_process_mac_pdu(mac,direct_ccch.cell,ue,direct_ccch.frame,direct_ccch.slot,
+                             direct_ccch.pdu,direct_ccch.length,direct_ccch.harq);
+  NR_SCHED_UNLOCK(&mac->sched_lock);
+}
 static void nr_rx_ra_sdu(gNB_MAC_INST *mac,
                          nr_cell_sched_t *cell,
                          const frame_t frame,
@@ -839,7 +880,9 @@ static void nr_rx_ra_sdu(gNB_MAC_INST *mac,
   // re-initialize ta update variables after RA procedure completion
   UE->UE_sched_ctrl.ta_frame = (frame + 100) % MAX_FRAME_NUMBER;
 
-  LOG_A(NR_MAC, "%4d.%2d PUSCH with TC_RNTI 0x%04x received correctly\n", frame, slot, rnti);
+  extern bool nr_b210_hold_direct4(unsigned,int,int) __attribute__((weak));
+    const bool direct_grant = nr_b210_hold_direct4 && nr_b210_hold_direct4(rnti,frame,slot);
+    if (!direct_grant) LOG_A(NR_MAC, "%4d.%2d PUSCH with TC_RNTI 0x%04x received correctly\n", frame, slot, rnti);
 
   NR_UE_sched_ctrl_t *UE_scheduling_control = &UE->UE_sched_ctrl;
   DevAssert(harq_pid >= 0 && harq_pid < 8);
@@ -903,15 +946,37 @@ static void nr_rx_ra_sdu(gNB_MAC_INST *mac,
   // First byte corresponds to R/LCID MAC sub-header
   memcpy(ra->cont_res_id, &sdu[1], sizeof(uint8_t) * 6);
 
-  // Decode MAC PDU
-  nr_process_mac_pdu(mac, cell, UE, frame, slot, sdu, sdu_len, harq_pid);
+  extern bool nr_b210_hold_direct4(unsigned, int, int) __attribute__((weak));
+  const bool single = mac->UE_info.access_ue_list[0] == UE && !mac->UE_info.access_ue_list[1] && !mac->UE_info.connected_ue_list[0];
+          const bool tail_ok = sdu_len == 7 || (sdu_len > 7 && sdu_len <= sizeof(direct_ccch.pdu) &&
+                (sdu[7] == UL_SCH_LCID_PADDING || (sdu_len >= 9 && (sdu[7] == UL_SCH_LCID_S_BSR || sdu[7] == UL_SCH_LCID_S_TRUNCATED_BSR) &&
+                                                   (sdu_len == 9 || sdu[9] == UL_SCH_LCID_PADDING))));
+          const bool identity_ok = sdu_len >= 7 && sdu[0] == UL_SCH_LCID_CCCH_48_BITS && memcmp(sdu+1, (uint8_t[6]){0}, 6) != 0;
+          const bool timely = nr_b210_hold_direct4 && nr_b210_hold_direct4(UE->rnti,frame,slot);
+          const bool hold = ra->ra_type == RA_4_STEP && !UE->CellGroup && !direct_ccch.rnti && single && tail_ok && identity_ok && timely;
+          direct4_gate = (single ? 1 : 0) | (tail_ok ? 2 : 0) | (identity_ok ? 4 : 0) | (timely ? 8 : 0) | (!UE->CellGroup ? 16 : 0) | (hold ? 32 : 0);
+  if (hold) {
+    direct_ccch.mac = mac; direct_ccch.cell = cell; direct_ccch.rnti = UE->rnti;
+    direct_ccch.frame = frame; direct_ccch.slot = slot; direct_ccch.harq = harq_pid;
+    direct_ccch.length = sdu_len; memcpy(direct_ccch.pdu,sdu,sdu_len);
+  } else {
+    nr_process_mac_pdu(mac, cell, UE, frame, slot, sdu, sdu_len, harq_pid);
+  }
 
-  LOG_I(NR_MAC,
+  if (!direct_grant) LOG_I(NR_MAC,
         "Activating scheduling %s for TC_RNTI 0x%04x (state %s)\n",
         ra->ra_type == RA_2_STEP ? "MsgB" : "Msg4",
         UE->rnti,
         nrra_text[ra->ra_state]);
   ra->ra_state = ra->ra_type == RA_2_STEP ? nrRA_MsgB : nrRA_Msg4;
+  extern void nr_b210_msg3_ccch_ready(int, int, unsigned, bool) __attribute__((weak));
+  if (ra->ra_type == RA_4_STEP && nr_b210_msg3_ccch_ready)
+    nr_b210_msg3_ccch_ready(frame, slot, UE->rnti, mac->UE_info.access_ue_list[0] == UE &&
+                              !mac->UE_info.access_ue_list[1] && !mac->UE_info.connected_ue_list[0] &&
+                              cell->frame_structure.numb_slots_frame == 20 &&
+                              cell->common_channels.ServingCellConfigCommon->uplinkConfigCommon->initialUplinkBWP
+                                  ->rach_ConfigCommon->choice.setup->ra_ContentionResolutionTimer == 7 &&
+                              getenv("OAI_B210_SINGLE_UE"));
   LOG_D(NR_MAC, "TC_RNTI 0x%04x next RA state %s\n", UE->rnti, nrra_text[ra->ra_state]);
   return;
 }
@@ -2575,6 +2640,10 @@ void post_process_ulsch(gNB_MAC_INST *nr_mac,
                current_BWP,
                ss->searchSpaceType->present);
 
+  if (getenv("OAI_B210_CONNECTED_WINDOWS")) {
+    LOG_I(NR_MAC, "AIR_UL_GRANT rnti=%04x dci=%d.%d rx=%d.%d harq=%d round=%d\n",
+          UE->rnti, frame, slot, sched_pusch->frame, sched_pusch->slot, harq_id, cur_harq->round);
+  }
   cur_harq->sched_pusch.tpc_pusch = tpc;
 
   if (sched_srs > 0) {

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include "common/utils/nr/b210_prach_profile.h"
 #include "gnb_config.h"
 #include <ctype.h>
 #include <complex.h>
@@ -434,6 +435,21 @@ static int get_ulsyncvalidityduration_enum_value(int val)
 
 void fix_scc(NR_ServingCellConfigCommon_t *scc, uint64_t ssbmap)
 {
+  const int count = b210_ra_preamble_count();
+  if (count < 64) {
+    NR_RACH_ConfigCommon_t *rach = scc->uplinkConfigCommon->initialUplinkBWP->rach_ConfigCommon->choice.setup;
+    AssertFatal(rach && rach->ssb_perRACH_OccasionAndCB_PreamblesPerSSB &&
+                    rach->ssb_perRACH_OccasionAndCB_PreamblesPerSSB->present ==
+                        NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_one,
+                "B210 eight-preamble profile requires one SSB per RACH occasion\n");
+    if (!rach->totalNumberOfRA_Preambles)
+      rach->totalNumberOfRA_Preambles = calloc_or_fail(1, sizeof(*rach->totalNumberOfRA_Preambles));
+    *rach->totalNumberOfRA_Preambles = count;
+    rach->ssb_perRACH_OccasionAndCB_PreamblesPerSSB->choice.one =
+        NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB__one_n8;
+    LOG_I(NR_MAC, "B210 contention preambles per SSB: %d\n", count);
+  }
+
   scc->ssb_PositionsInBurst->present = get_ssb_len(scc);
   uint8_t curr_bit;
 

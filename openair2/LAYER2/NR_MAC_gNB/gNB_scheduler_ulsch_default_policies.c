@@ -134,6 +134,14 @@ int nr_ul_tda_select_default(gNB_MAC_INST *mac,
 }
 
 /* A helper function to determine if a UE needs a default grant. */
+/* Give the first SRB1 traffic room even before the UE has sent a BSR. */
+static void size_initial_setup_ul(const nr_ul_candidate_t *cand, int available, int *rbs, int *mcs)
+{
+  if (cand->UE->b210_setup_state == B210_SETUP_IDLE) return;
+  *rbs = max(*rbs, min(available, 24));
+  *mcs = max(*mcs, min(cand->max_mcs, 3));
+}
+
 static bool needs_default_grant(const nr_ul_candidate_t *c)
 {
   return c->sched_long_inactivity || (c->pending_bytes <= NR_UL_SMALL_BSR_BYTES && c->sr_cnt > 0);
@@ -352,7 +360,9 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
     if (block_len < min_rb)
       continue;
 
-    COMMIT_UL_ALLOC(params, cand, rbStart, min_rb, cand->sched_pusch.mcs, n_scheduled);
+    int setup_rbs = min_rb, setup_mcs = cand->sched_pusch.mcs;
+    size_initial_setup_ul(cand, block_len, &setup_rbs, &setup_mcs);
+    COMMIT_UL_ALLOC(params, cand, rbStart, setup_rbs, setup_mcs, n_scheduled);
     if (cand->scheduled)
       n++;
   }
@@ -458,7 +468,9 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
     if (block_len < min_rb)
       continue;
 
-    COMMIT_UL_ALLOC(params, cand, rbStart, min_rb, cand->sched_pusch.mcs, n_scheduled);
+    int setup_rbs = min_rb, setup_mcs = cand->sched_pusch.mcs;
+    size_initial_setup_ul(cand, block_len, &setup_rbs, &setup_mcs);
+    COMMIT_UL_ALLOC(params, cand, rbStart, setup_rbs, setup_mcs, n_scheduled);
   }
 
   return n_scheduled;

@@ -6,6 +6,7 @@
  * \brief rrc procedures for gNB
  */
 
+#include "common/utils/b210_ra_time.h"
 #include <netinet/in.h>
 #include <netinet/sctp.h>
 #include <stdbool.h>
@@ -662,7 +663,13 @@ static void rrc_gNB_generate_RRCSetup(instance_t instance,
   ue_p->xids[xid] = RRC_SETUP;
   NR_SRB_ToAddModList_t *SRBs = createSRBlist(ue_p, false);
 
+  bool trace = getenv("OAI_B210_MSG4_PREWARM") != NULL;
+  int64_t w = trace ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+  int64_t c = trace ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
   int size = do_RRCSetup(buf, sizeof(buf), xid, masterCellGroup, masterCellGroup_len, SRBs);
+  if (trace)
+    LOG_I(NR_RRC, "MSG4_RRC_ENCODE rnti=%04x wall_us=%ld cpu_us=%ld bytes=%d\n", ue_p->rnti,
+          (long)(b210_ra_clock(CLOCK_MONOTONIC)-w), (long)(b210_ra_clock(CLOCK_THREAD_CPUTIME_ID)-c), size);
   AssertFatal(size > 0, "do_RRCSetup failed\n");
   AssertFatal(size <= 1024, "memory corruption\n");
 
@@ -1463,9 +1470,13 @@ static void rrc_handle_RRCSetupRequest(gNB_RRC_INST *rrc,
     return;
   }
   UE->ongoing_reconfiguration = false;
-  UE->measConfig = nr_rrc_get_measconfig(rrc, msg->nr_cellid, UE);
+  const bool defer_measurements = getenv("OAI_B210_MSG4_AIR") != NULL;
+  if (!defer_measurements)
+    UE->measConfig = nr_rrc_get_measconfig(rrc, msg->nr_cellid, UE);
   activate_srb(UE, 1);
   rrc_gNB_generate_RRCSetup(0, ue_context_p, msg->du2cu_rrc_container, msg->du2cu_rrc_container_length);
+  if (defer_measurements)
+    UE->measConfig = nr_rrc_get_measconfig(rrc, msg->nr_cellid, UE);
 }
 
 static const char *get_reestab_cause(NR_ReestablishmentCause_t c)
@@ -2389,7 +2400,14 @@ static int rrc_gNB_decode_dcch(gNB_RRC_INST *rrc, const f1ap_ul_rrc_message_t *m
 
         /* trigger UE capability enquiry if we don't have them yet */
         if (UE->ue_cap_buffer.len == 0) {
-          rrc_gNB_generate_UECapabilityEnquiry(rrc, UE);
+          /* An initial context for a data-triggered service request may carry
+         * Service Accept. The protected SRB1 can deliver it during capability enquiry. */
+        if (UE->establishment_cause == NR_EstablishmentCause_mo_Data && UE->n_initial_pdu == 0
+            && UE->nas_pdu.len > 0 && getenv("OAI_B210_MSG4_AIR") != NULL) {
+          LOG_I(NR_RRC, "UE %u: forwarding protected NAS before capability exchange for mo-Data\n", UE->rrc_ue_id);
+          rrc_forward_ue_nas_message(rrc, UE);
+        }
+        rrc_gNB_generate_UECapabilityEnquiry(rrc, UE);
           /* else blocks are executed after receiving UE capability info */
         } else if (UE->n_initial_pdu > 0) {
           /* there were PDU sessions with the NG UE Context setup, but we had

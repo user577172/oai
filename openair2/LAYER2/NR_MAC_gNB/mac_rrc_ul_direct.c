@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include "common/utils/b210_ra_time.h"
 #include "nr_mac_gNB.h"
 #include "intertask_interface.h"
 
@@ -106,6 +107,8 @@ static void initial_ul_rrc_message_transfer_direct(module_id_t module_id, const 
   msg->ittiMsgHeader.originInstance = -1; // means monolithic
   f1ap_initial_ul_rrc_message_t *f1ap_msg = &F1AP_INITIAL_UL_RRC_MESSAGE(msg);
   *f1ap_msg = cp_initial_ul_rrc_message_transfer(ul_rrc);
+  if (getenv("OAI_B210_MSG4_PREWARM"))
+    LOG_I(NR_MAC, "MSG4_RRC_ENQUEUE rnti=%04x\n", ul_rrc->crnti);
   itti_send_msg_to_task(TASK_RRC_GNB, module_id, msg);
 }
 
