@@ -13,7 +13,14 @@ esac
 alive() {
   [ -s "$run/gnb.pid" ] && kill -0 "$(cat "$run/gnb.pid")" 2>/dev/null
 }
-if ! alive; then sh "$base/run-cfg40.sh" start; fi
+if ! alive; then
+  echo 'Preparing eth0 and checking the link to 241...'
+  sh /usr/bin/on || {
+    echo 'Network setup failed. gNB was not started.' >&2
+    exit 1
+  }
+  sh "$base/run-cfg40.sh" start
+fi
 echo 'Waiting for B210 BCCH (up to 5 min)...'
 n=0
 while alive && [ "$n" -lt 150 ]; do
