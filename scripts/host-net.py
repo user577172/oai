@@ -143,7 +143,12 @@ def apply(cidr,gw,targets):
         call('ip -4 addr add '+cidr+' dev wwan0 noprefixroute')
         check(cidr in addr(), 'wwan0 未配置获配的 IPv4: '+cidr)
         call(f'ip -4 route add table 5242 {u}/32 dev tun0')
-        call(f'ip -4 route add table 5242 default via {gw} dev wwan0 onlink src {u}')
+        # A raw-IP modem has a single peer. Its reported gateway can also be the local UPF.
+        wwan=link()
+        if 'POINTOPOINT' in wwan.get('flags',[]) and wwan.get('link_type')=='none':
+            call(f'ip -4 route add table 5242 default dev wwan0 scope link src {u}')
+        else:
+            call(f'ip -4 route add table 5242 default via {gw} dev wwan0 onlink src {u}')
         if local0:
             call('ip -4 rule add pref 1001 lookup local');call('ip -4 rule del pref 0 lookup local')
         for x in rules(u):call('ip -4 rule add '+x)
