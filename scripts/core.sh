@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 241 / cachefix. Run as xsai-6g.
+# Run as xsai-6g.
 set -euo pipefail
 S=$(dirname "$(readlink -f "$0")")
 C=$(dirname "$S")/ext/x86_cn5g_and_mariaDB
 fail() { echo "错误：$*" >&2; exit 1; }
-usage() { echo "用法：./core.sh 启动核心网，./core.sh --stop 先停止实验 UE，再停止网元并清除 tun0，保留 MariaDB。"; }
+usage() { echo "用法：./${0##*/} 启动核心网，./${0##*/} --stop 先停止实验 UE，再停止网元并清除 tun0，保留 MariaDB。"; }
 
 wait_db() {
   local status=$1 msg deadline
@@ -24,11 +24,17 @@ wait_db() {
 }
 
 start_core() {
-  local status n
+  local status n nf
   status=$(./scripts/status-cn5g.sh)
   wait_db "$status"
   n=$(awk '/^(upf|smf|amf) RUNNING/{i++} END{print i+0}' <<< "$status")
   if (( n == 0 )); then
+    # The supervisor reads PID files as the lab user, including during --stop.
+    for nf in upf smf amf; do
+      if [[ ! -e "run/$nf.pid" ]]; then
+        (umask 077; set -C; : > "run/$nf.pid")
+      fi
+    done
     sudo ./scripts/start-cn5g.sh 9>&-
   elif (( n != 3 )); then
     echo "$status"
@@ -63,7 +69,9 @@ stop_core() {
   done
   if ip link show dev tun0 &>/dev/null; then check_tun; fi
   # Release the UE before AMF teardown, including when the user skipped ue.sh --stop.
-  "$S/ue.sh" --stop || fail 'UE 停止未完成，保留网元以便重试。'
+  local ue="$S/ue.sh"
+  if [[ ${0##*/} == core35.sh ]]; then ue="$S/ue35.sh"; fi
+  "$ue" --stop || fail 'UE 停止未完成，保留网元以便重试。'
   for n in amf smf upf; do
     pid=${managed[$n]:-}
     if [[ -n $pid && -d /proc/$pid ]]; then
@@ -71,7 +79,7 @@ stop_core() {
       sudo kill -TERM "$pid" || [[ ! -d /proc/$pid ]] || fail "无法停止 $n。"
     fi
   done
-  deadline=$((SECONDS + 20))
+  deadline=$((SECONDS + 40))
   for n in amf smf upf; do
     pid=${managed[$n]:-}
     while [[ -n $pid && -d /proc/$pid ]]; do
