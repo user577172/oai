@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 #include <uhd/usrp/multi_usrp.hpp>
+extern "C" void nr_b210_sync_connected_clock(int64_t) __attribute__((weak));
 extern "C" unsigned nr_b210_connected_rnti(void) __attribute__((weak));
 extern "C" int64_t nr_b210_connected_window(int64_t,int64_t) __attribute__((weak));
 extern "C" bool nr_b210_prach_only(void) __attribute__((weak));
@@ -280,7 +281,10 @@ class B210RxWindows {
             sync_us = before + rtt/2;
             sync_rtt = rtt;
             sync_tick = tick;
-            device_offset.store(tick - host_ticks(sync_us), std::memory_order_release);
+            const int64_t offset = tick - host_ticks(sync_us);
+            device_offset.store(offset, std::memory_order_release);
+            if (rate == 15360000 && nr_b210_sync_connected_clock && std::getenv("OAI_B210_DATA_WINDOWS"))
+              nr_b210_sync_connected_clock(offset);
           }
         }
         const int64_t now = sync_tick + int64_t((us() - sync_us) * rate / 1e6);

@@ -2013,6 +2013,25 @@ void rrc_forward_ue_nas_message(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
   free_byte_array(msg);
 }
 
+// Dedicated to the single-UE SA bench. A zero-session initial context
+// may deliver protected NAS on SRB1 without enabling optional radio features.
+static bool defer_cap_enabled(void)
+{
+  const char *flag = getenv("OAI_B210_DEFER_CAPABILITIES");
+  return flag && !strcmp(flag, "1") && getenv("OAI_B210_SINGLE_UE") && getenv("OAI_B210_MSG4_AIR");
+}
+
+static bool defer_cap_for_nas(const gNB_RRC_INST *rrc, const gNB_RRC_UE_t *ue)
+{
+  return defer_cap_enabled() && NODE_IS_MONOLITHIC(rrc->node_type) && IS_SA_MODE(get_softmodem_params())
+         && !rrc->nrdc_config.combination_count && !ue->nrdc && !ue->ho_context
+         && ue->as_security_active && !ue->an_release && !ue->ongoing_reconfiguration
+         && !ue->n_initial_pdu && !seq_arr_size(&ue->pduSessions) && !ue->ue_cap_buffer.len
+         && ue->nas_pdu.buf && ue->nas_pdu.len && !transaction_ongoing(ue)
+         && (ue->establishment_cause == NR_EstablishmentCause_mo_Signalling
+             || ue->establishment_cause == NR_EstablishmentCause_mo_Data);
+}
+
 static void handle_ueCapabilityInformation(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, const NR_UECapabilityInformation_t *ue_cap_info)
 {
   int xid = ue_cap_info->rrc_TransactionIdentifier;
@@ -2125,6 +2144,12 @@ static void handle_ueCapabilityInformation(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, 
   }
 
   rrc_gNB_send_NGAP_UE_CAPABILITIES_IND(rrc, UE, ue_cap_info);
+  if (UE->deferred_cap_inflight) {
+    // The real capability report is forwarded above. Never repeat ICS or NAS.
+    UE->deferred_cap_inflight = false;
+    LOG_I(NR_RRC, "UE %u: deferred NR capability report forwarded\n", UE->rrc_ue_id);
+    return;
+  }
 
   if (UE->n_initial_pdu > 0) {
     /* there were PDU sessions with the NG UE Context setup, but we had to set
@@ -2252,6 +2277,8 @@ static void handle_rrcReconfigurationComplete(gNB_RRC_INST *rrc, gNB_RRC_UE_t *U
               "UE %d: RRC Reconfiguration Complete for PDU session establishment, but no PDU sessions were setup\n",
               UE->rrc_ue_id);
       reset_delayed_action(&UE->delayed_action);
+      if (UE->deferred_cap_ticks && seq_arr_size(&UE->pduSessions))
+        UE->deferred_cap_ticks = 15; // allow data bearer setup and first uplink transmissions
       /* once a PDU session is established, we can start NR-DC */
       start_nrdc = true;
       break;
@@ -2326,6 +2353,32 @@ static void rrc_gNB_generate_UECapabilityEnquiry(gNB_RRC_INST *rrc, gNB_RRC_UE_t
   nr_rrc_transfer_protected_rrc_message(rrc, ue, DL_SCH_LCID_DCCH, msg_id, buffer, size);
 }
 
+// The timer belongs to TASK_RRC_GNB. It never retains a UE pointer
+// across messages, so a released context leaves no outstanding work.
+static void deferred_cap_tick(gNB_RRC_INST *rrc)
+{
+  if (!rrc)
+    return;
+  rrc_gNB_ue_context_t *ctx = NULL;
+  RB_FOREACH(ctx, rrc_nr_ue_tree_s, &rrc->rrc_ue_head) {
+    gNB_RRC_UE_t *ue = &ctx->ue_context;
+    if (!ue->deferred_cap_ticks)
+      continue;
+    if (!ue->as_security_active || ue->an_release || ue->ue_cap_buffer.len) {
+      ue->deferred_cap_ticks = 0;
+      continue;
+    }
+    if (--ue->deferred_cap_ticks)
+      continue;
+    if (transaction_ongoing(ue) || ue->delayed_action.ongoing_transaction || ue->ongoing_reconfiguration || ue->ho_context) {
+      ue->deferred_cap_ticks = 1;
+      continue;
+    }
+    ue->deferred_cap_inflight = true;
+    rrc_gNB_generate_UECapabilityEnquiry(rrc, ue);
+  }
+}
+
 static int rrc_gNB_decode_dcch(gNB_RRC_INST *rrc, const f1ap_ul_rrc_message_t *msg)
 {
   /* we look up by CU UE ID! Do NOT change back to RNTI! */
@@ -2397,6 +2450,14 @@ static int rrc_gNB_decode_dcch(gNB_RRC_INST *rrc, const f1ap_ul_rrc_message_t *m
         /* configure ciphering */
         nr_rrc_pdcp_config_security(UE, true);
         UE->as_security_active = true;
+
+        if (defer_cap_for_nas(rrc, UE)) {
+          LOG_I(NR_RRC, "UE %u: zero-session context secured, defer NR capability enquiry and forward NAS\n", UE->rrc_ue_id);
+          UE->deferred_cap_ticks = 30; // also query UEs not asking for a PDU session
+          rrc_gNB_send_NGAP_INITIAL_CONTEXT_SETUP_RESP(rrc, UE);
+          rrc_forward_ue_nas_message(rrc, UE);
+          break;
+        }
 
         /* trigger UE capability enquiry if we don't have them yet */
         if (UE->ue_cap_buffer.len == 0) {
@@ -3846,6 +3907,10 @@ void *rrc_gnb_task(void *args_p)
   instance_t instance;
   int result;
 
+  long cap_timer_id = -1;
+  if (defer_cap_enabled())
+    timer_setup(1, 0, TASK_RRC_GNB, 0, TIMER_PERIODIC, NULL, &cap_timer_id);
+
   long stats_timer_id = 1;
   if (!IS_SOFTMODEM_NOSTATS) {
     /* timer to write stats to file */
@@ -3868,6 +3933,8 @@ void *rrc_gnb_task(void *args_p)
     switch (ITTI_MSG_ID(msg_p)) {
       case TERMINATE_MESSAGE:
         LOG_W(NR_RRC, " *** Exiting NR_RRC thread\n");
+        if (cap_timer_id != -1)
+          timer_remove(cap_timer_id);
         timer_remove(stats_timer_id);
         itti_exit_task();
         break;
@@ -3877,7 +3944,9 @@ void *rrc_gnb_task(void *args_p)
         break;
 
       case TIMER_HAS_EXPIRED:
-        if (TIMER_HAS_EXPIRED(msg_p).timer_id == stats_timer_id) {
+        if (TIMER_HAS_EXPIRED(msg_p).timer_id == cap_timer_id) {
+          deferred_cap_tick(RC.nrrrc[0]);
+        } else if (TIMER_HAS_EXPIRED(msg_p).timer_id == stats_timer_id) {
           nr_rrc_sample_conn_count(RC.nrrrc[0]);
           if (!write_rrc_stats(RC.nrrrc[0]))
             timer_remove(stats_timer_id);

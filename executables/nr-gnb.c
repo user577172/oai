@@ -101,6 +101,11 @@ static int connected_key, last_feedback_key;
 static int64_t connected_tick, connected_us, last_feedback_tick;
 static int64_t connected_ul[256];
 static int64_t b210_clock_offset;
+// Keep grant lead estimates on the same clock as the RX command thread.
+void nr_b210_sync_connected_clock(int64_t ticks) {
+  if (__atomic_load_n(&connected_rnti, __ATOMIC_ACQUIRE))
+    __atomic_store_n(&b210_clock_offset, ticks, __ATOMIC_RELEASE);
+}
 static int connected_first[256];
 static int64_t connected_now_us(void) {
   struct timespec t;

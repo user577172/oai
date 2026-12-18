@@ -17,6 +17,22 @@
 #include "openair3/NRPPA/nrppa_gNB_config.h"
 #include "openair2/F1AP/lib/f1ap_positioning.h"
 
+/* The LC list is authoritative under the scheduler lock. QoS priority may
+ * be zero. Waiting for the first UL DTCH to finish NAS is circular: the
+ * first such packet already needs a useful grant. Keep SRB-only access intact. */
+static int b210_data_lcid(NR_UE_info_t *ue)
+{
+  if (!ue || !getenv("OAI_B210_DATA_WINDOWS") || !getenv("OAI_B210_SINGLE_UE"))
+    return 0;
+  NR_UE_sched_ctrl_t *sc = &ue->UE_sched_ctrl;
+  for (int i = 0; i < seq_arr_size(&sc->lc_config); ++i) {
+    const nr_lc_config_t *lc = seq_arr_at(&sc->lc_config, i);
+    if (!lc->suspended && lc->lcid >= UL_SCH_LCID_DTCH && lc->lcid <= UL_SCH_LCID_DTCH + 28)
+      return lc->lcid;
+  }
+  return 0;
+}
+
 static const uint16_t NR_TRANSFORM_PRECODE_RB_LUT[274] = {
     0,   1,   2,   3,   4,   5,   6,   6,   8,   9,   10,  10,  12,  12,  12,  15,  16,  16,  18,  18,  20,  20,  20,  20,  24,
     25,  25,  27,  27,  27,  30,  30,  32,  32,  32,  32,  36,  36,  36,  36,  40,  40,  40,  40,  40,  45,  45,  45,  48,  48,
@@ -2641,8 +2657,19 @@ void post_process_ulsch(gNB_MAC_INST *nr_mac,
                ss->searchSpaceType->present);
 
   if (getenv("OAI_B210_CONNECTED_WINDOWS")) {
-    LOG_I(NR_MAC, "AIR_UL_GRANT rnti=%04x dci=%d.%d rx=%d.%d harq=%d round=%d\n",
-          UE->rnti, frame, slot, sched_pusch->frame, sched_pusch->slot, harq_id, cur_harq->round);
+    static _Thread_local unsigned reported, previous;
+    const int drb = b210_data_lcid(UE);
+    const unsigned tag = ((unsigned)UE->rnti << 8) | drb;
+    if (tag != previous) {
+      previous = tag;
+      reported = 0;
+    }
+    ++reported;
+    if (reported <= 5 || reported % 32 == 0 || cur_harq->round)
+      LOG_I(NR_MAC, "AIR_UL_GRANT rnti=%04x dci=%d.%d rx=%d.%d harq=%d round=%d mcs=%d rb=%d sym=%d tbs=%d drb=%d state=%d bwp=%d n=%u\n",
+            UE->rnti, frame, slot, sched_pusch->frame, sched_pusch->slot, harq_id, cur_harq->round,
+            sched_pusch->mcs, sched_pusch->rbSize, sched_pusch->tda_info.nrOfSymbols, sched_pusch->tb_size,
+            drb, UE->b210_setup_state, sched_pusch->bwp_info.bwpSize, reported);
   }
   cur_harq->sched_pusch.tpc_pusch = tpc;
 
@@ -2795,8 +2822,18 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
     /* number of bytes we think the UE still has to transmit */
     const int B = max(0, sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes);
 
-    const int inactivity = nr_ue_ul_inactivity_slots(fs, sched_ctrl, sched_frame, sched_slot);
-    const bool long_inactivity = inactivity >= max_inactivity;
+    const bool poll_drb = fs->numb_slots_frame == 20 && fs->numb_slots_period == 10 && b210_data_lcid(UE);
+    int inactivity = nr_ue_ul_inactivity_slots(fs, sched_ctrl, sched_frame, sched_slot);
+    if (poll_drb) {
+      // Use the last actual grant, including slot 18/19, not the first UL slot
+      // of the frame. Do not issue another speculative poll in the same period.
+      const int cycle = 1024 * fs->numb_slots_frame;
+      inactivity = ((sched_frame - sched_ctrl->last_ul_frame) * fs->numb_slots_frame
+                    + sched_slot - sched_ctrl->last_ul_slot + cycle) % cycle;
+      if (!B && !sched_ctrl->sr_cnt && inactivity < fs->numb_slots_period)
+        continue;
+    }
+    const bool long_inactivity = inactivity >= (poll_drb ? min(160, max_inactivity) : max_inactivity);
 
     /* Consider the UE if (1) we think it has more bytes awaiting than what we
      * scheduled, (2) it requested a grant through SR, or (3) we did not schedule
@@ -2875,11 +2912,18 @@ void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_pro
    * but we might not necessarily reach it */
   bool last_dl = (current.s % fs->numb_slots_period) == (fs->period_cfg.num_dl_slots - 1);
 
+  // The B2 24-PRB TDD profile has two full UL slots after each mixed slot.
+  // A three-symbol default grant is too small for a DRB SDU. Do not spend the
+  // UE's SR on it. Leave setup, other cells and pending HARQ retransmissions alone.
+  NR_UE_info_t *single = nr_mac->UE_info.connected_ue_list[0];
+  const bool prefer_full = single && !nr_mac->UE_info.connected_ue_list[1] &&
+                           fs->numb_slots_frame == 20 && fs->numb_slots_period == 10 &&
+                           is_ul_slot(8, fs) && is_ul_slot(9, fs) && b210_data_lcid(single);
   fsn_t *next = &cell->ul_next;
   while (max_dci > 0) {
     /* go to the next UL slot, skipping DL if necessary */
     *next = fsn_get_max(*next, min_next);
-    while (!is_ul_slot(next->s, fs))
+    while (!is_ul_slot(next->s, fs) || (prefer_full && next->s % 10 == 7 && single->UE_sched_ctrl.retrans_ul_harq.head < 0))
       *next = fsn_add_delta(*next, 1);
     if (!is_dl_slot(current.s, fs)) // if current slot is not DL, nothing to do
       break;

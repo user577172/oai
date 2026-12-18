@@ -1372,6 +1372,7 @@ static NR_MU_MIMO_job_groups_t group_pusch_jobs(PHY_VARS_gNB *gNB, NR_gNB_PUSCH_
   return groups;
 }
 
+extern bool nr_b210_batch_data_pusch(const nfapi_nr_pusch_pdu_t *) __attribute__((weak));
 static _Thread_local bool timing_msg3;
 static int receive_ul_jobs(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_IND_t *UL_INFO,
                            NR_gNB_PUCCH_job_t *pucch, int n_pucch,
@@ -1441,7 +1442,12 @@ static int receive_ul_jobs(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_I
   int num_pusch = 0;
 
   // Group the jobs using group index
-  int64_t demod_start = timing_msg3 ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+  static _Thread_local unsigned data_grants;
+  const bool sample_data = !timing_msg3 && n_pusch_jobs == 1 && frame_parms->nb_antennas_rx == 1
+                           && gNB->threadPool.len_thr >= 2 && nr_b210_batch_data_pusch
+                           && nr_b210_batch_data_pusch(&pusch[0].pusch_pdu) && (data_grants++ & 31u) == 0;
+  const bool phase_timing = timing_msg3 || sample_data;
+  int64_t demod_start = phase_timing ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
   int64_t demod_cpu = timing_msg3 ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
   NR_MU_MIMO_job_groups_t pusch_groups = group_pusch_jobs(gNB, pusch, n_pusch_jobs);
 
@@ -1484,9 +1490,13 @@ static int receive_ul_jobs(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_I
 
   if (num_pusch > 0) {
     START_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
-    int64_t ldpc_start = timing_msg3 ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+    int64_t ldpc_start = phase_timing ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
     int64_t ldpc_cpu = timing_msg3 ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
     int ret_nr_ulsch_procedures = nr_ulsch_procedures(gNB, frame_rx, slot_rx, ulsch_idx_to_decode, num_pusch, UL_INFO);
+    if (sample_data)
+      LOG_I(PHY, "B210_DATA_PHASE rx=%d.%d n=%u demod_wall_us=%ld decode_wall_us=%ld\n",
+            frame_rx, slot_rx, data_grants, (long)(ldpc_start - demod_start),
+            (long)(b210_ra_clock(CLOCK_MONOTONIC) - ldpc_start));
     if (timing_msg3)
       LOG_I(PHY, "MSG3_PHY_PHASE rx=%d.%d demod_wall_us=%ld demod_cpu_us=%ld decode_wall_us=%ld decode_cpu_us=%ld\n",
             frame_rx,slot_rx,(long)(ldpc_start-demod_start),(long)(ldpc_cpu-demod_cpu),

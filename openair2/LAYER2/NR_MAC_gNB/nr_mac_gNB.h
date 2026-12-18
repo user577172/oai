@@ -727,6 +727,9 @@ typedef struct {
   int pucch_consecutive_dtx_cnt;
   bool ul_failure;
   int ul_failure_timer;
+  // Sparse B210 reception can skip frames between scheduler calls.
+  int64_t b210_ul_deadline;
+  int64_t b210_release_deadline;
   int release_timer;
   CSI_report_t CSI_report;
   /// number of SR received for this UE since the last UL grant

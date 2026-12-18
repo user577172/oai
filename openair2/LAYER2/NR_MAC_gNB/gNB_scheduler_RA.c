@@ -1422,6 +1422,32 @@ static bool nr_get_Msg3alloc(nr_cell_sched_t *cell, int current_slot, frame_t cu
       bwpStart = act_bwp_start;
   }
 
+  // Pre-rendering a RAR can jump over the slot that normally recycles
+  // this ring entry, especially after a UE release. Rebase only the Msg3
+  // target under the MAC lock, before checking or reserving any RBs.
+  if (compact && getenv("OAI_B210_DATA_WINDOWS") && cell->frame_structure.numb_slots_frame == 20) {
+    const int horizon = cell->UL_tti_req_ahead_size;
+    const int idx = ul_buffer_index(ra->Msg3_frame, ra->Msg3_slot, 20, horizon);
+    nfapi_nr_ul_tti_request_t *req = &cell->UL_tti_req_ahead[idx];
+    if (req->SFN != ra->Msg3_frame || req->Slot != ra->Msg3_slot) {
+      const int cycle = 1024 * 20;
+      const int now = current_frame * 20 + current_slot;
+      const int forward = (ra->Msg3_frame * 20 + ra->Msg3_slot - now + cycle) % cycle;
+      const int age = (now - req->SFN * 20 - req->Slot + cycle) % cycle;
+      if (!forward || forward >= horizon || (req->n_pdus && (!age || age >= cycle / 2)))
+        return false; // out of horizon or still occupied by a current/future grant
+      static unsigned reports;
+      if (reports++ < 8)
+        LOG_I(NR_MAC, "MSG3_RING_REBASE tx=%d.%d old=%u.%u new=%d.%d age=%d\n",
+              current_frame, current_slot, req->SFN, req->Slot, ra->Msg3_frame, ra->Msg3_slot, age);
+      req->SFN = ra->Msg3_frame;
+      req->Slot = ra->Msg3_slot;
+      req->n_pdus = req->n_ulsch = req->n_ulcch = req->n_group = 0;
+      if (cell->vrb_map_UL_size == horizon)
+        memcpy(vrb_map_UL, cell->ulprbbl, sizeof(uint16_t) * MAX_BWP_SIZE);
+    }
+  }
+
   /* search msg3_nb_rb free RBs */
   int rbSize = 0;
   int rbStart = 0;

@@ -4355,16 +4355,30 @@ bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR
   return true;
 }
 
+static bool b210_window_timer(void)
+{
+  const char *p = getenv("OAI_B210_WINDOW_TIMERS");
+  return p && !strcmp(p, "1") && getenv("OAI_B210_SINGLE_UE") && getenv("OAI_B210_CONNECTED_WINDOWS");
+}
+
 void nr_mac_trigger_release_timer(NR_UE_sched_ctrl_t *sched_ctrl, NR_SubcarrierSpacing_t subcarrier_spacing)
 {
   // trigger 60ms
   sched_ctrl->release_timer = 100 << subcarrier_spacing;
+  sched_ctrl->b210_release_deadline = b210_window_timer() ? b210_ra_clock(CLOCK_MONOTONIC) + 100000 : 0;
 }
 
 bool nr_mac_check_release(NR_UE_sched_ctrl_t *sched_ctrl)
 {
   if (sched_ctrl->release_timer == 0)
     return false;
+  if (sched_ctrl->b210_release_deadline) {
+    if (b210_ra_clock(CLOCK_MONOTONIC) < sched_ctrl->b210_release_deadline)
+      return false;
+    sched_ctrl->b210_release_deadline = 0;
+    sched_ctrl->release_timer = 0;
+    return true;
+  }
   sched_ctrl->release_timer--;
   return sched_ctrl->release_timer == 0;
 }
@@ -4389,6 +4403,9 @@ void nr_mac_trigger_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl, NR_SubcarrierSpac
     return;
   }
   sched_ctrl->ul_failure = true;
+  // A confirmed UL failure already stops scheduling. Give the UE two seconds
+  // to recover before requesting release, then preserve the full CU grace time.
+  sched_ctrl->b210_ul_deadline = b210_window_timer() ? b210_ra_clock(CLOCK_MONOTONIC) + 2000000 : 0;
   // UL_FAILURE_TIMEOUT ms till triggering release request
   // UL_FAILURE_REQ_GRACE ms till automatically released after request
   sched_ctrl->ul_failure_timer = (UL_FAILURE_REQ_GRACE + UL_FAILURE_TIMEOUT) << subcarrier_spacing;
@@ -4397,6 +4414,7 @@ void nr_mac_trigger_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl, NR_SubcarrierSpac
 void nr_mac_reset_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl)
 {
   sched_ctrl->ul_failure = false;
+  sched_ctrl->b210_ul_deadline = 0;
   sched_ctrl->ul_failure_timer = 0;
   sched_ctrl->pusch_consecutive_dtx_cnt = 0;
 }
@@ -4426,6 +4444,19 @@ bool nr_mac_check_ul_failure(gNB_MAC_INST *nrmac, int rnti, NR_UE_sched_ctrl_t *
 {
   if (!sched_ctrl->ul_failure)
     return false;
+  if (sched_ctrl->b210_ul_deadline) {
+    int64_t now = b210_ra_clock(CLOCK_MONOTONIC);
+    if (now < sched_ctrl->b210_ul_deadline)
+      return false;
+    if (sched_ctrl->ul_failure_timer > UL_FAILURE_REQ_GRACE) {
+      sched_ctrl->ul_failure_timer = UL_FAILURE_REQ_GRACE;
+      sched_ctrl->b210_ul_deadline = now + 1000LL * UL_FAILURE_REQ_GRACE;
+      LOG_W(NR_MAC, "B210 request normal release for lost UE %04x\n", rnti);
+      return !nr_mac_request_release_ue(nrmac, rnti);
+    }
+    LOG_W(NR_MAC, "B210 release grace expired for lost UE %04x\n", rnti);
+    return true;
+  }
   if (sched_ctrl->ul_failure_timer > 0)
     sched_ctrl->ul_failure_timer--;
   /* trigger once: trigger when ul_failure_timer == UL_FAILURE_REQ_GRACE( we

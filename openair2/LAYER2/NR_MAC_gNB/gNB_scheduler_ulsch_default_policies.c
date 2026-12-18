@@ -137,7 +137,33 @@ int nr_ul_tda_select_default(gNB_MAC_INST *mac,
 /* Give the first SRB1 traffic room even before the UE has sent a BSR. */
 static void size_initial_setup_ul(const nr_ul_candidate_t *cand, int available, int *rbs, int *mcs)
 {
-  if (cand->UE->b210_setup_state == B210_SETUP_IDLE) return;
+  // SRB-only access keeps the existing large setup grant. Once an active
+  // DRB exists, avoid relying on an SRB/DTCH state transition or exact BWP size.
+  if (available >= *rbs && cand->sched_pusch.tda_info.nrOfSymbols >= 10 &&
+      getenv("OAI_B210_DATA_WINDOWS") && getenv("OAI_B210_SINGLE_UE")) {
+    NR_UE_sched_ctrl_t *ctrl = &cand->UE->UE_sched_ctrl;
+    for (int j = 0; j < seq_arr_size(&ctrl->lc_config); ++j) {
+      const nr_lc_config_t *lc = seq_arr_at(&ctrl->lc_config, j);
+      if (lc->suspended || lc->lcid < UL_SCH_LCID_DTCH || lc->lcid > UL_SCH_LCID_DTCH + 28)
+        continue;
+      NR_UE_UL_BWP_t *bwp = &cand->UE->current_UL_BWP;
+      const NR_pusch_dmrs_t dm = cand->sched_pusch.dmrs_info;
+      uint16_t rate, need = *rbs;
+      uint8_t qm;
+      uint32_t tbs;
+      update_ul_ue_R_Qm(*mcs, bwp->mcs_table, bwp->pusch_Config, &rate, &qm);
+      // 84-byte IPv4 echo plus radio headers and BSR. nr_find_nb_rb also
+      // returns the maximum when the free block cannot meet the target.
+      const int limit = max(*rbs, min(available, 16));
+      nr_find_nb_rb(qm, rate, bwp->transform_precoding, cand->sched_pusch.nrOfLayers,
+                    cand->sched_pusch.tda_info.nrOfSymbols, dm.N_PRB_DMRS * dm.num_dmrs_symb,
+                    108, *rbs, limit, &tbs, &need);
+      *rbs = need;
+      return;
+    }
+  }
+  if (cand->UE->b210_setup_state == B210_SETUP_IDLE)
+    return;
   *rbs = max(*rbs, min(available, 24));
   *mcs = max(*mcs, min(cand->max_mcs, 3));
 }
