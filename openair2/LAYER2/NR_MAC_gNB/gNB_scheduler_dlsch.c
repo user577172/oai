@@ -319,10 +319,9 @@ static uint32_t update_dlsch_buffer(frame_t frame, slot_t slot, NR_UE_info_t *UE
   for (int i = 0; i < n; ++i) {
     logical_chan_id_t lcid = ch[i];
 
+    sched_ctrl->rlc_status[lcid] = ret[i];
     if (ret[i].bytes_in_buffer == 0)
       continue;
-
-    sched_ctrl->rlc_status[lcid] = ret[i];
     dl_pdus_total += sched_ctrl->rlc_status[lcid].pdus_in_buffer;
     sched_ctrl->num_total_bytes += sched_ctrl->rlc_status[lcid].bytes_in_buffer;
     LOG_D(MAC,
@@ -1132,6 +1131,14 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
         }
 
         T(T_GNB_MAC_LCID_DL, T_INT(rnti), T_INT(frame), T_INT(slot), T_INT(lcid), T_INT(lcid_bytes), T_INT(nr_rlc_tx_list_occupancy(rnti, lcid)));
+        if (lcid == DL_SCH_LCID_CCCH && lcid_bytes > 0 && UE->b210_setup_state == B210_SETUP_COMMON)
+          sched_pdsch->action = nr_b210_ack_initial_setup;
+        if (lcid == DL_SCH_LCID_DCCH && UE->b210_setup_state == B210_SETUP_NAS)
+        LOG_I(NR_MAC, "CONNECTED_DL_SRB1 tx=%d.%d rnti=%04x pid=%d bytes=%d tbs=%d\n",
+              frame, slot, rnti, current_harq_pid, lcid_bytes, (int)TBS);
+      if (lcid == DL_SCH_LCID_CCCH && getenv("OAI_B210_CONNECTED_WINDOWS"))
+          LOG_I(NR_MAC, "CONNECTED_CCCH tx=%d.%d rnti=%04x harq=%d tbs=%d rlc_bytes=%d pending=%d\n",
+                frame, slot, rnti, current_harq_pid, (int)TBS, lcid_bytes, candidate->pending_bytes_per_lcid[lcid]);
         UE->mac_stats.dl.lc_bytes[lcid] += lcid_bytes;
       }
     } else if (get_softmodem_params()->phy_test || get_softmodem_params()->do_ra) {

@@ -441,6 +441,8 @@ int get_ul_period_idx_from_abs_slot(const frame_structure_t *fs, int abs_slot, b
 static void config_common(nr_cell_sched_t *cell, const nr_mac_config_t *config, NR_ServingCellConfigCommon_t *scc)
 {
   nfapi_nr_config_request_scf_t *cfg = &cell->config;
+  ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cell->b210_initial.prepared);
+  memset(&cell->b210_initial, 0, sizeof(cell->b210_initial));
   cell->common_channels.ServingCellConfigCommon = scc;
   free_dbt_config(&cfg->dbt_config);
   if (config->bt.num_beams > 0) {

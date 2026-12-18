@@ -1086,6 +1086,16 @@ void nr_rrc_config_dl_tda(NR_PDSCH_TimeDomainResourceAllocationList_t *pdsch_Tim
       }
     }
   }
+  const char *compact = getenv("OAI_B210_COMPACT_RAR");
+  if (compact && strcmp(compact, "1") == 0 && len_coreset >= 1 && len_coreset <= 2) {
+    NR_PDSCH_TimeDomainResourceAllocation_t *rar = calloc_or_fail(1, sizeof(*rar));
+    const char *short_rar = getenv("OAI_B210_SHORT_RAR");
+    const bool two_symbols = short_rar && strcmp(short_rar, "1") == 0;
+    rar->mappingType = two_symbols ? NR_PDSCH_TimeDomainResourceAllocation__mappingType_typeB
+                                   : NR_PDSCH_TimeDomainResourceAllocation__mappingType_typeA;
+    rar->startSymbolAndLength = get_SLIV(len_coreset, two_symbols ? 2 : 4);
+    asn1cSeqAdd(&pdsch_TimeDomainAllocationList->list, rar);
+  }
 }
 
 static struct NR_PUSCH_TimeDomainResourceAllocation *set_TimeDomainResourceAllocation(const int k2, long sliv)
@@ -1214,6 +1224,13 @@ void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int min_fb_delay, n
     }
   }
 
+  // Keep the normal full-slot entries. The windowed B210 profile also advertises
+  // a seven-symbol Msg3 with the same K2, leaving the feedback and grant slot intact.
+  if (getenv("OAI_B210_SHORT_MSG3") && mu == 1 && scc->tdd_UL_DL_ConfigurationCommon &&
+      scc->tdd_UL_DL_ConfigurationCommon->pattern1.nrofUplinkSymbols < 7 && tda_list->list.count < 16) {
+    tda = set_TimeDomainResourceAllocation(k2, get_SLIV(0, 7));
+    asn1cSeqAdd(&tda_list->list, tda);
+  }
   AssertFatal(tda_list->list.count <= 16, "cannot reach all UL slots with current TDD configuration\n");
   qsort(tda_list->list.array, tda_list->list.count, sizeof(tda_list->list.array), tda_cmp);
 }

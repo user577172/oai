@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include "common/utils/b210_ra_time.h"
+#include "SCHED_NR/nr_rar_timing.h"
 #include "common/utils/fsn.h"
 #include "PHY/defs_gNB.h"
 #include "sched_nr.h"
@@ -346,6 +348,32 @@ static void nr_generate_prs_gNB(PHY_VARS_gNB *gNB, int slot, int slot_prs, prs_c
   apply_nr_rotation_TX_masked(fp, prs_txdataF, 1, fp->symbol_rotation[0], slot, &local_phase_comp_prb_mask[0][0], prb_mask_words);
 }
 
+typedef struct {
+  PHY_VARS_gNB *gnb;
+  const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch;
+  int slot;
+  int mask_words;
+  task_ans_t done;
+  int64_t start, end;
+  int32_t *wave;
+} rar_control_job_t;
+
+static _Thread_local struct { long control, data; int concurrent; } msg4_phy_time;
+void nr_report_short_msg4(int frame,int slot,unsigned msg4)
+{
+  LOG_I(PHY,"MSG4_PHY tx=%d.%d rnti=%04x concurrent=%d pdcch_us=%ld pdsch_us=%ld wave_hit=%d\n",
+        frame,slot,msg4,msg4_phy_time.concurrent,msg4_phy_time.control,msg4_phy_time.data,msg4_phy_time.control==-1);
+}
+static void generate_rar_control(void *arg)
+{
+  rar_control_job_t *job = arg;
+  job->start = nr_rar_time_us();
+  nr_generate_dci(job->gnb, job->pdcch, &job->gnb->frame_parms, job->slot, job->mask_words);
+  if (job->wave) render_control_wave(&job->gnb->frame_parms,job->gnb->common_vars.txdataF[0],job->pdcch->DurationSymbols,job->wave);
+  job->end = nr_rar_time_us();
+  completed_task_ans(&job->done);
+}
+
 void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
                            const nfapi_nr_dl_tti_request_t *DL_req,
                            const nfapi_nr_tx_data_request_t *TX_req,
@@ -384,6 +412,37 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
   for (int i = 0; i < UL_dci_req->numPdus; ++i)
     nr_generate_dci(gNB, &UL_dci_req->ul_dci_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
 
+  extern bool nr_b210_rar_for_slot(int, int) __attribute__((weak));
+  nr_rar_timing = (nr_rar_timing_t){.active = nr_b210_rar_for_slot && nr_b210_rar_for_slot(frame, slot)};
+  extern unsigned nr_b210_current_msg4(void) __attribute__((weak));
+  const unsigned msg4 = nr_b210_current_msg4 ? nr_b210_current_msg4() : 0;
+  int64_t serial_ctrl_us = 0, data_begin = 0, data_end = 0;
+  rar_control_job_t control = {.gnb = gNB, .slot = slot, .mask_words = prb_mask_words};
+  const nfapi_nr_dl_tti_request_pdu_t *pdus = DL_req->dl_tti_request_body.dl_tti_pdu_list;
+  if ((msg4 || nr_rar_timing.active) && fp->nb_antennas_tx == 1 &&
+      !gNB->enable_analog_das && !UL_dci_req->numPdus && DL_req->dl_tti_request_body.nPDUs == 2 &&
+      pdus[0].PDUType == NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE && pdus[1].PDUType == NFAPI_NR_DL_TTI_PDSCH_PDU_TYPE) {
+    const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *c = &pdus[0].pdcch_pdu.pdcch_pdu_rel15;
+    const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *d = &pdus[1].pdsch_pdu.pdsch_pdu_rel15;
+    // Control and shared channel writers, including the beam map and rotation,
+    // touch disjoint symbol ranges in this compact single-port grant.
+    if (c->numDlDci == 1 && c->StartSymbolIndex + c->DurationSymbols <= d->StartSymbolIndex) {
+      if (msg4 && c->StartSymbolIndex == 0 && c->DurationSymbols <= 2 && d->NrOfSymbols == 2 && d->StartSymbolIndex + 2 <= 14) {
+        extern void nr_msg4_resource_mask(unsigned,int,int,int,int);
+        nr_msg4_resource_mask(msg4,slot,c->DurationSymbols,d->StartSymbolIndex,d->NrOfSymbols);
+      }
+      if (msg4 && nr_msg4_use_control(gNB,c,slot)) {
+        /* The normal beam assignment and private, phase-rotated grid are ready. */
+        serial_ctrl_us = -1;
+      } else {
+      if (msg4 && !c->StartSymbolIndex) control.wave=nr_msg4_live_control_buffer(gNB,msg4,slot,c->DurationSymbols);
+      control.pdcch = c;
+      init_task_ans(&control.done, 1);
+      nr_rar_timing.queued = nr_rar_time_us();
+      pushTpool(&gNB->threadPool, (task_t){.func = generate_rar_control, .args = &control});
+      }
+    }
+  }
   int num_pdsch = 0;
   for (int i = 0; i < DL_req->dl_tti_request_body.nPDUs; ++i) {
     const nfapi_nr_dl_tti_request_pdu_t *dl_tti_pdu = &DL_req->dl_tti_request_body.dl_tti_pdu_list[i];
@@ -392,7 +451,11 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
         nr_common_signal_procedures(gNB, frame, slot, &dl_tti_pdu->ssb_pdu, prb_mask_words);
         break;
       case NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE:
-        nr_generate_dci(gNB, &dl_tti_pdu->pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
+        if (!control.pdcch && serial_ctrl_us != -1) {
+          const int64_t begin = msg4 ? nr_rar_time_us() : 0;
+          nr_generate_dci(gNB, &dl_tti_pdu->pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
+          if (msg4) serial_ctrl_us = nr_rar_time_us() - begin;
+        }
         break;
       case NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE:
         nr_generate_csi_rs_gNB(gNB, slot, &dl_tti_pdu->csi_rs_pdu, prb_mask_words);
@@ -421,9 +484,23 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
  
   if (num_pdsch > 0) {
     LOG_D(PHY, "PDSCH generation started (%d) in frame %d.%d\n", num_pdsch, frame, slot);
+    if (nr_rar_timing.active) nr_rar_timing.data_start = nr_rar_time_us();
+    if (msg4) data_begin = nr_rar_time_us();
     nr_generate_pdsch(gNB, num_pdsch, gNB->dlsch, frame, slot);
+    if (msg4) data_end = nr_rar_time_us();
+    if (nr_rar_timing.active) nr_rar_timing.data_end = nr_rar_time_us();
   }
-
+  if (control.pdcch) {
+    join_task_ans(&control.done);
+    nr_rar_timing.joined = nr_rar_time_us();
+    nr_rar_timing.control_start = control.start;
+    nr_rar_timing.control_end = control.end;
+  }
+  if (msg4) {
+    msg4_phy_time.control=control.pdcch ? control.end-control.start : serial_ctrl_us;
+    msg4_phy_time.data=data_end-data_begin;
+    msg4_phy_time.concurrent=control.pdcch!=NULL;
+  }
   for (int aa = 0; aa < fp->nb_antennas_tx; aa++) {
     T(T_GNB_PHY_DL_OUTPUT_SIGNAL,
       T_INT(0),
@@ -551,6 +628,10 @@ static void nr_fill_indication(const PHY_VARS_gNB *gNB,
   crc->num_cb = pusch_pdu->pusch_data.num_cb;
   crc->ul_cqi = get_pusch_cqi(pusch, frame, slot_rx);
   crc->timing_advance = get_pusch_ta(gNB, stats, pusch, frame, slot_rx);
+  if (getenv("OAI_B210_PLAN_RAR"))
+    LOG_I(NR_PHY,"B210_CRC rx=%d.%d rnti=%04x crc_ok=%d dtx=%d mcs=%d rb=%d+%d symbols=%d+%d tbs=%u ta=%d cqi=%d\n",
+          frame,slot_rx,pusch_pdu->rnti,!crc->tb_crc_status,dtx_flag,pusch_pdu->mcs_index,pusch_pdu->rb_start,pusch_pdu->rb_size,
+          pusch_pdu->start_symbol_index,pusch_pdu->nr_of_symbols,pusch_pdu->pusch_data.tb_size,crc->timing_advance,crc->ul_cqi);
   // in terms of dBFS range -128 to 0 with 0.1 step
   crc->rssi = (dtx_flag == 0) ? get_pusch_rssi(pusch, pusch_pdu->param_v4.numSpatialStreamIndices) : 0;
 
@@ -1130,9 +1211,25 @@ static void handle_pusch_rx_group_trigger(PHY_VARS_gNB *gNB,
 
 static bool pusch_signal_detected(PHY_VARS_gNB *gNB, NR_gNB_PUSCH *pusch_vars, NR_gNB_ULSCH_t *ulsch)
 {
-  const bool detected =
-      dB_fixed_x10(pusch_vars->ulsch_power_tot) >= dB_fixed_x10(pusch_vars->ulsch_noise_power_tot) + gNB->pusch_thres;
+  const int power = dB_fixed_x10(pusch_vars->ulsch_power_tot);
+  const int noise = dB_fixed_x10(pusch_vars->ulsch_noise_power_tot);
+  const int margin = power - noise;
+  const bool detected = margin >= gNB->pusch_thres;
+  extern unsigned nr_b210_connected_rnti(void) __attribute__((weak));
+  /* For a low-rate connected grant with positive energy above noise, let the
+   * transport-block decoder discriminate a weak transmission from DTX. */
+  const bool weak_grant = !detected && margin >= 10 && ulsch->harq_process &&
+                          ulsch->harq_process->ulsch_pdu.mcs_index <= 3 && nr_b210_connected_rnti &&
+                          nr_b210_connected_rnti() == ulsch->rnti && ulsch->rnti != 0;
+  if (weak_grant)
+    LOG_I(NR_PHY, "B210_WEAK_DECODE rx=%d.%d rnti=%04x margin_db10=%d\n", ulsch->frame, ulsch->slot, ulsch->rnti, margin);
 
+  static _Thread_local int trace_access = -1, access_reports;
+  if (trace_access < 0) trace_access = getenv("OAI_B210_GRANT_RX") != NULL;
+  if (trace_access && access_reports++ < 128)
+    LOG_I(NR_PHY, "B210_PUSCH rx=%d.%d rnti=%04x detected=%d signal_db10=%d noise_db10=%d threshold_db10=%d\n",
+          ulsch->frame, ulsch->slot, ulsch->rnti, detected, dB_fixed_x10(pusch_vars->ulsch_power_tot),
+          dB_fixed_x10(pusch_vars->ulsch_noise_power_tot), gNB->pusch_thres);
   LOG_D(NR_PHY,
         "PUSCH %s in %d.%d (%d,%d,%d)\n",
         detected ? "detected" : "not detected",
@@ -1142,7 +1239,7 @@ static bool pusch_signal_detected(PHY_VARS_gNB *gNB, NR_gNB_PUSCH *pusch_vars, N
         dB_fixed_x10(pusch_vars->ulsch_noise_power_tot),
         gNB->pusch_thres);
 
-  if (detected) {
+  if (detected || weak_grant) {
     pusch_vars->DTX = 0;
   } else {
     NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
@@ -1152,7 +1249,7 @@ static bool pusch_signal_detected(PHY_VARS_gNB *gNB, NR_gNB_PUSCH *pusch_vars, N
       stats->ulsch_stats.DTX++;
   }
 
-  return detected;
+  return detected || weak_grant;
 }
 
 static bool drop_old_pucch(const void *data, void *user)
@@ -1275,7 +1372,13 @@ static NR_MU_MIMO_job_groups_t group_pusch_jobs(PHY_VARS_gNB *gNB, NR_gNB_PUSCH_
   return groups;
 }
 
-int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_IND_t *UL_INFO)
+extern bool nr_b210_batch_data_pusch(const nfapi_nr_pusch_pdu_t *) __attribute__((weak));
+static _Thread_local bool timing_msg3;
+static int receive_ul_jobs(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_IND_t *UL_INFO,
+                           NR_gNB_PUCCH_job_t *pucch, int n_pucch,
+                           NR_gNB_PUSCH_job_t *pusch, int n_pusch_jobs,
+                           NR_gNB_SRS_job_t *srs, int n_srs)
+
 {
   /* those variables to log T_GNB_PHY_PUCCH_PUSCH_IQ only when we try to decode */
   int pusch_DTX = 0;
@@ -1284,19 +1387,6 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
   const uint16_t ofdm_symbol_size = frame_parms->ofdm_symbol_size;
 
   fsn_t now = {frame_rx, slot_rx, frame_parms->numerology_index};
-
-  spsc_q_drop_while(&gNB->pucch_queue, drop_old_pucch, &now);
-  NR_gNB_PUCCH_job_t pucch[MAX_NUM_NR_UCI_PDUS];
-  int n_pucch = spsc_q_get_while(&gNB->pucch_queue, get_current_pucch, &now, pucch, sizeof(*pucch), MAX_NUM_NR_UCI_PDUS);
-
-  spsc_q_drop_while(&gNB->pusch_queue, drop_old_pusch, &now);
-  NR_gNB_PUSCH_job_t pusch[MAX_UL_PDUS_PER_SLOT];
-  int n_pusch_jobs = spsc_q_get_while(&gNB->pusch_queue, get_current_pusch, &now, pusch, sizeof(*pusch), MAX_UL_PDUS_PER_SLOT);
-
-  spsc_q_drop_while(&gNB->srs_queue, drop_old_srs, &now);
-  NR_gNB_SRS_job_t srs[MAX_NUM_NR_SRS_PDUS];
-  int n_srs = spsc_q_get_while(&gNB->srs_queue, get_current_srs, &now, srs, sizeof(*srs), MAX_NUM_NR_SRS_PDUS);
-
   LOG_D(PHY,"phy_procedures_gNB_uespec_RX frame %d, slot %d\n",frame_rx,slot_rx);
   {
     // Mask of occupied RBs, per symbol and PRB
@@ -1352,6 +1442,13 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
   int num_pusch = 0;
 
   // Group the jobs using group index
+  static _Thread_local unsigned data_grants;
+  const bool sample_data = !timing_msg3 && n_pusch_jobs == 1 && frame_parms->nb_antennas_rx == 1
+                           && gNB->threadPool.len_thr >= 2 && nr_b210_batch_data_pusch
+                           && nr_b210_batch_data_pusch(&pusch[0].pusch_pdu) && (data_grants++ & 31u) == 0;
+  const bool phase_timing = timing_msg3 || sample_data;
+  int64_t demod_start = phase_timing ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+  int64_t demod_cpu = timing_msg3 ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
   NR_MU_MIMO_job_groups_t pusch_groups = group_pusch_jobs(gNB, pusch, n_pusch_jobs);
 
   for (int i = 0; i < pusch_groups.n_active_groups; i++) {
@@ -1393,7 +1490,17 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
 
   if (num_pusch > 0) {
     START_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
+    int64_t ldpc_start = phase_timing ? b210_ra_clock(CLOCK_MONOTONIC) : 0;
+    int64_t ldpc_cpu = timing_msg3 ? b210_ra_clock(CLOCK_THREAD_CPUTIME_ID) : 0;
     int ret_nr_ulsch_procedures = nr_ulsch_procedures(gNB, frame_rx, slot_rx, ulsch_idx_to_decode, num_pusch, UL_INFO);
+    if (sample_data)
+      LOG_I(PHY, "B210_DATA_PHASE rx=%d.%d n=%u demod_wall_us=%ld decode_wall_us=%ld\n",
+            frame_rx, slot_rx, data_grants, (long)(ldpc_start - demod_start),
+            (long)(b210_ra_clock(CLOCK_MONOTONIC) - ldpc_start));
+    if (timing_msg3)
+      LOG_I(PHY, "MSG3_PHY_PHASE rx=%d.%d demod_wall_us=%ld demod_cpu_us=%ld decode_wall_us=%ld decode_cpu_us=%ld\n",
+            frame_rx,slot_rx,(long)(ldpc_start-demod_start),(long)(ldpc_cpu-demod_cpu),
+            (long)(b210_ra_clock(CLOCK_MONOTONIC)-ldpc_start),(long)(b210_ra_clock(CLOCK_THREAD_CPUTIME_ID)-ldpc_cpu));
     if (ret_nr_ulsch_procedures != 0)
       LOG_E(NR_PHY, "Error in nr_ulsch_procedures, returned %d\n", ret_nr_ulsch_procedures);
     STOP_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
@@ -1436,6 +1543,63 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
 #endif // E3_AGENT
 
   return pusch_DTX;
+}
+
+int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_IND_t *UL_INFO)
+{
+  const NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
+  fsn_t now = {frame_rx, slot_rx, frame_parms->numerology_index};
+
+  spsc_q_drop_while(&gNB->pucch_queue, drop_old_pucch, &now);
+  NR_gNB_PUCCH_job_t pucch[MAX_NUM_NR_UCI_PDUS];
+  int n_pucch = spsc_q_get_while(&gNB->pucch_queue, get_current_pucch, &now, pucch, sizeof(*pucch), MAX_NUM_NR_UCI_PDUS);
+
+  spsc_q_drop_while(&gNB->pusch_queue, drop_old_pusch, &now);
+  NR_gNB_PUSCH_job_t pusch[MAX_UL_PDUS_PER_SLOT];
+  int n_pusch_jobs = spsc_q_get_while(&gNB->pusch_queue, get_current_pusch, &now, pusch, sizeof(*pusch), MAX_UL_PDUS_PER_SLOT);
+
+  spsc_q_drop_while(&gNB->srs_queue, drop_old_srs, &now);
+  NR_gNB_SRS_job_t srs[MAX_NUM_NR_SRS_PDUS];
+  int n_srs = spsc_q_get_while(&gNB->srs_queue, get_current_srs, &now, srs, sizeof(*srs), MAX_NUM_NR_SRS_PDUS);
+
+  return receive_ul_jobs(gNB, frame_rx, slot_rx, UL_INFO, pucch, n_pucch, pusch, n_pusch_jobs, srs, n_srs);
+}
+
+struct msg3_job_key { int frame, slot; unsigned rnti; };
+static bool matches_msg3_head(const void *data, void *user)
+{
+  const NR_gNB_PUSCH_job_t *job = data;
+  const struct msg3_job_key *key = user;
+  return key->frame == job->frame && key->slot == job->slot && key->rnti == job->pusch_pdu.rnti;
+}
+
+// Windowed RX may skip slots with no captured IQ. Retire only jobs with
+// timestamps older than the current logical slot, as on the regular RX path.
+void nr_b210_drop_elapsed_ul(PHY_VARS_gNB *gNB, int frame, int slot)
+{
+  fsn_t now = {frame, slot, gNB->frame_parms.numerology_index};
+  spsc_q_drop_while(&gNB->pucch_queue,drop_old_pucch,&now);
+  spsc_q_drop_while(&gNB->pusch_queue,drop_old_pusch,&now);
+  spsc_q_drop_while(&gNB->srs_queue,drop_old_srs,&now);
+}
+
+void nr_b210_drop_past_pusch(PHY_VARS_gNB *gNB, int frame, int slot)
+{
+  fsn_t now = {frame, slot, gNB->frame_parms.numerology_index};
+  spsc_q_drop_while(&gNB->pusch_queue, drop_old_pusch, &now);
+}
+
+bool nr_b210_take_msg3_job(PHY_VARS_gNB *gNB, int frame, int slot, unsigned rnti, NR_gNB_PUSCH_job_t *job)
+{
+  struct msg3_job_key key = {frame, slot, rnti};
+  return spsc_q_get_if(&gNB->pusch_queue, matches_msg3_head, &key, job, sizeof(*job));
+}
+
+void nr_b210_receive_msg3_job(PHY_VARS_gNB *gNB, int frame, int slot, NR_UL_IND_t *ind, NR_gNB_PUSCH_job_t *job)
+{
+  timing_msg3 = true;
+  receive_ul_jobs(gNB, frame, slot, ind, NULL, 0, job, 1, NULL, 0);
+  timing_msg3 = false;
 }
 
 void nr_save_ul_tti_req(PHY_VARS_gNB *gNB, nfapi_nr_ul_tti_request_t *UL_tti_req)

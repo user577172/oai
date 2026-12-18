@@ -1090,7 +1090,10 @@ void ue_context_release_command(const f1ap_ue_context_rel_cmd_t *cmd)
   if (f1inst >= 0)
     newGtpuDeleteAllTunnels(f1inst, cmd->gNB_DU_ue_id);
 
-  if (UE->UE_sched_ctrl.ul_failure || !cmd->rrc_container) {
+  // The contention window for this temporary RNTI has already expired.
+  // Retire the access UE on the CU command rather than queueing SRB1 on it.
+  const bool contention_expired = UE->ra && UE->ra->b210_msg4_release_pending;
+  if (contention_expired || UE->UE_sched_ctrl.ul_failure || !cmd->rrc_container) {
     /* The UE is already not connected anymore or we have nothing to forward*/
     nr_mac_release_ue(mac, cmd->gNB_DU_ue_id);
     nr_mac_trigger_release_complete(mac, cmd->gNB_DU_ue_id);
@@ -1207,6 +1210,13 @@ void dl_rrc_message_transfer(const f1ap_dl_rrc_message_t *dl_rrc)
         dl_rrc->srb_id);
 
   gNB_MAC_INST *mac = RC.nrmac[0];
+  NR_SCHED_LOCK(&mac->sched_lock);
+  if (!find_nr_UE(&mac->UE_info, dl_rrc->gNB_DU_ue_id) && !find_ra_UE(&mac->UE_info, dl_rrc->gNB_DU_ue_id)) {
+    NR_SCHED_UNLOCK(&mac->sched_lock);
+    LOG_W(NR_MAC, "Discard late DL RRC transfer for released RNTI %04x (CU UE ID %d)\n",
+          dl_rrc->gNB_DU_ue_id, dl_rrc->gNB_CU_ue_id);
+    return;
+  }
   if (!du_exists_f1_ue_data(dl_rrc->gNB_DU_ue_id)) {
     LOG_D(NR_MAC, "No CU UE ID stored for UE RNTI %04x, adding CU UE ID %d\n", dl_rrc->gNB_DU_ue_id, dl_rrc->gNB_CU_ue_id);
     f1_ue_data_t new_ue_data = {.secondary_ue = dl_rrc->gNB_CU_ue_id};
@@ -1224,14 +1234,13 @@ void dl_rrc_message_transfer(const f1ap_dl_rrc_message_t *dl_rrc)
    * with the old gNB-DU UE F1AP ID." */
   if (dl_rrc->old_gNB_DU_ue_id != NULL) {
     if (*dl_rrc->old_gNB_DU_ue_id != dl_rrc->gNB_DU_ue_id) {
-      NR_SCHED_LOCK(&mac->sched_lock);
       process_reestablishment(mac, dl_rrc->gNB_DU_ue_id, *dl_rrc->old_gNB_DU_ue_id);
-      NR_SCHED_UNLOCK(&mac->sched_lock);
     } else
       LOG_E(NR_MAC, "Current and old gNB DU UE ID are the same (%04x), cannot do reestablishment\n", dl_rrc->gNB_DU_ue_id);
   }
   /* the DU ue id is the RNTI */
   nr_rlc_srb_recv_sdu(dl_rrc->gNB_DU_ue_id, dl_rrc->srb_id, dl_rrc->rrc_container, dl_rrc->rrc_container_length);
+  NR_SCHED_UNLOCK(&mac->sched_lock);
 }
 
 /** @brief For CN-initiated Paging, enqueue one MAC record per F1AP/NGAP Paging.

@@ -17,6 +17,7 @@ MYSQL_BUNDLE="$OAI_ROOT/ext/mysql"
 X86_ROOT="$OAI_ROOT/ext/x86_cn5g_and_mariaDB"
 # shellcheck disable=SC1091
 source "$CONFIG_DIR/runtime.env"
+LOG_DIR="${LOG_DIR:-$STATE_DIR/logs}"
 LIB="$PREFIX/lib/private:$PREFIX/lib/boost:$PREFIX/lib/local:$PREFIX/lib/system"
 
 die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
@@ -41,7 +42,13 @@ select_core() {
   local m
   CORE_BIN=""
   CORE_LIB=""
-  if [[ -x "$PREFIX/bin/upf" ]]; then
+  if [[ "$ARCH_WANT" == RISC-V && -x "$PREFIX/bin-riscv/upf" ]] &&
+     [[ "$(elf_machine "$PREFIX/bin-riscv/upf")" == *"$ARCH_WANT"* ]]; then
+    CORE_BIN="$PREFIX/bin-riscv"
+    local lib="$PREFIX/lib-riscv"
+    CORE_LIB="$lib/private:$lib/boost:$lib/local:$lib/system"
+  fi
+  if [[ -z $CORE_BIN && -x "$PREFIX/bin/upf" ]]; then
     m="$(elf_machine "$PREFIX/bin/upf")"
     if [[ -z $ARCH_WANT || "$m" == *"$ARCH_WANT"* ]]; then
       CORE_BIN="$PREFIX/bin"
@@ -58,7 +65,7 @@ select_core() {
       warn "改用 $X86_ROOT/bin 里的 x86 版 UPF/SMF/AMF"
     fi
   fi
-  [[ -n $CORE_BIN ]] || die "找不到与主机 $(uname -m) 架构匹配的 UPF/SMF/AMF（$PREFIX/bin 与 $X86_ROOT/bin）"
+  [[ -n $CORE_BIN ]] || die "找不到与主机 $(uname -m) 架构匹配的 UPF/SMF/AMF（$PREFIX/bin、$PREFIX/bin-riscv 和 $X86_ROOT/bin）"
   ok "5GC 后端 $CORE_BIN（$(elf_machine "$CORE_BIN/upf")）"
 }
 
@@ -76,11 +83,16 @@ select_mysql() {
       MYSQL_KIND=bundle
       MYSQL_BASE="$MYSQL_BUNDLE"
       MYSQL_BIN="$MYSQL_BUNDLE/bin/mysqld"
-      MYSQL_DATADIR="$MYSQL_BUNDLE/data"
+      MYSQL_DATADIR="${OAI_MYSQL_DATADIR:-$MYSQL_BUNDLE/data}"
       MYSQL_PID_FILE="$MYSQL_BUNDLE/run/mysqld.pid"
       MYSQL_SOCKET="$MYSQL_BUNDLE/run/mysqld.sock"
       MYSQL_LOG="$MYSQL_BUNDLE/logs/error.log"
       MYSQL_STDOUT="$MYSQL_BUNDLE/logs/stdout.log"
+      if [[ "${LOCAL_RF_NETWORK:-0}" == 1 ]]; then
+        MYSQL_DATADIR="$MYSQL_BUNDLE/run/data"
+        MYSQL_LOG="$LOG_DIR/mysql-error.log"
+        MYSQL_STDOUT="$LOG_DIR/mysql-stdout.log"
+      fi
       MYSQL_LD="$MYSQL_BUNDLE/lib"
       MYSQL_INSTALL_DB=""
       MYSQL_EXTRA=(--plugin-dir="$MYSQL_BUNDLE/plugin" --lc-messages-dir="$MYSQL_BUNDLE/share" --mysqlx=OFF)
@@ -176,7 +188,7 @@ start_mysql() {
   if ss -ltn 2>/dev/null | grep -qE '127\.0\.0\.1:3306[[:space:]]'; then
     die "127.0.0.1:3306 已被占用，请先停掉别的 mysql/mariadb"
   fi
-  mkdir -p "$(dirname "$MYSQL_PID_FILE")" "$(dirname "$MYSQL_LOG")"
+  install -d -o "$run_user" "$(dirname "$MYSQL_PID_FILE")" "$(dirname "$MYSQL_LOG")"
   rm -f "$MYSQL_SOCKET" "$MYSQL_PID_FILE"
   LD_LIBRARY_PATH="$MYSQL_LD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   nohup "$MYSQL_BIN" --no-defaults \
@@ -200,7 +212,7 @@ start_mysql() {
 start_core() {
   echo "== 3/5 启动 UPF / SMF / AMF =="
   local name pidfile
-  mkdir -p "$STATE_DIR/logs" "$STATE_DIR/run"
+  mkdir -p "$LOG_DIR" "$STATE_DIR/run"
   for name in upf smf amf; do
     pidfile="$STATE_DIR/run/$name.pid"
     if [[ -s "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
@@ -214,15 +226,15 @@ start_core() {
 
   # 顺序要紧：UPF 先占住 PFCP/UDP 8805，SMF 再启动
   nohup env LD_LIBRARY_PATH="$CORE_LIB" "$CORE_BIN/upf" -c "$CONFIG_DIR/upf.yaml" \
-    >"$STATE_DIR/logs/upf.log" 2>&1 </dev/null &
+    >"$LOG_DIR/upf.log" 2>&1 </dev/null &
   echo $! >"$STATE_DIR/run/upf.pid"
   sleep 2
   nohup env LD_LIBRARY_PATH="$CORE_LIB" "$CORE_BIN/smf" -c "$CONFIG_DIR/smf.yaml" -o \
-    >"$STATE_DIR/logs/smf.log" 2>&1 </dev/null &
+    >"$LOG_DIR/smf.log" 2>&1 </dev/null &
   echo $! >"$STATE_DIR/run/smf.pid"
   sleep 2
   nohup env LD_LIBRARY_PATH="$CORE_LIB" "$CORE_BIN/amf" -c "$CONFIG_DIR/amf.yaml" -o \
-    >"$STATE_DIR/logs/amf.log" 2>&1 </dev/null &
+    >"$LOG_DIR/amf.log" 2>&1 </dev/null &
   echo $! >"$STATE_DIR/run/amf.pid"
   sleep 3
   ok "upf=$(cat "$STATE_DIR/run/upf.pid") smf=$(cat "$STATE_DIR/run/smf.pid") amf=$(cat "$STATE_DIR/run/amf.pid")（$CORE_BIN）"
@@ -249,17 +261,24 @@ network() {
   ok "ip_forward=1，UE 网段 $UE_SUBNET 经 $WAN_IF 做 MASQUERADE"
 }
 
+prepare_local_rf_network() {
+  [[ "${LOCAL_RF_NETWORK:-0}" == 1 ]] || return 0
+  local entry iface addr
+  for entry in "cn5g-amf:$AMF_IP" "cn5g-upf:$UPF_N3_IP" "cn5g-gnb:$GNB_N3_IP"; do
+    iface="${entry%%:*}"
+    addr="${entry#*:}"
+    if ! ip link show "$iface" >/dev/null 2>&1; then
+      ip link add "$iface" type dummy
+    fi
+    ip address replace "$addr/32" dev "$iface"
+    ip link set "$iface" up
+  done
+}
+
 preflight
 start_mysql
+prepare_local_rf_network
 start_core
 network
 echo "== 5/5 自检 =="
-echo
-"$PREFIX/scripts/check-cn5g.sh" || true
-cat <<EOF
-
-核心网已启动。日志：$STATE_DIR/logs/{upf,smf,amf}.log
-  MariaDB 日志：$MYSQL_LOG
-下一步：另一终端 cd ~/scope-kmh-minimal4-cachefix-20261110 && ./deploy.sh 起 FPGA
-        客机里执行 start-rfsim.sh 起 gNB+UE
-EOF
+"$PREFIX/scripts/check-cn5g.sh"

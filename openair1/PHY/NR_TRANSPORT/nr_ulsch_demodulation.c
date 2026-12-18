@@ -624,7 +624,7 @@ static void nr_pusch_symbol_processing(void *arg)
     if (pusch_vars->ul_valid_re_per_slot[symbol] == 0)
       continue;
     int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
-    int buffer_length = ceil_mod(pusch_vars->ul_valid_re_per_slot[symbol] * NR_NB_SC_PER_RB, 16);
+    int buffer_length = ceil_mod(rel15_ul->rb_size * NR_NB_SC_PER_RB, 16);
     int16_t llrs[rel15_ul->nrOfLayers][ceil_mod(buffer_length * rel15_ul->qam_mod_order, 64)] __attribute__((aligned(32)));
     int16_t *llrss[rel15_ul->nrOfLayers];
     for (int l = 0; l < rel15_ul->nrOfLayers; l++)
@@ -759,6 +759,21 @@ static rate_match_info_uci_t get_uci_on_pusch_info(const nfapi_nr_pusch_pdu_t *p
   return uci_info;
 }
 
+extern bool nr_b210_current_msg3(int, int) __attribute__((weak));
+extern unsigned nr_b210_connected_rnti(void) __attribute__((weak));
+
+/* A PHY grant precedes LCID demultiplexing. Restrict batching to the exact
+ * connected B2 data allocation, never change the coded bits or HARQ state. */
+bool nr_b210_batch_data_pusch(const nfapi_nr_pusch_pdu_t *pdu)
+{
+  return pdu->rb_size == 13 && pdu->rb_start == 0 && pdu->nr_of_symbols == 13 && pdu->start_symbol_index == 0
+         && pdu->bwp_size == 24 && pdu->subcarrier_spacing == 1 && pdu->nrOfLayers == 1 && pdu->mcs_index == 3
+         && pdu->qam_mod_order == 2 && pdu->pusch_data.tb_size == 111 && pdu->pusch_data.rv_index == 0
+         && pdu->rnti && nr_b210_connected_rnti && nr_b210_connected_rnti() == pdu->rnti
+         && getenv("OAI_B210_DATA_WINDOWS") && getenv("OAI_B210_SINGLE_UE");
+}
+
+
 int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                          NR_gNB_PUSCH **pusch_vars_group,
                          const nfapi_nr_pusch_pdu_t **rel15_ul_group,
@@ -771,6 +786,8 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   const nfapi_nr_pusch_pdu_t *rel15_ul_ref = rel15_ul_group[0];
   NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
   const nfapi_nr_spatial_stream_index_t *p = &rel15_ul_ref->param_v4;
+  const bool inline_msg3 = group_size == 1 && frame_parms->nb_antennas_rx == 1
+                           && nr_b210_current_msg3 && nr_b210_current_msg3(frame, slot);
   uint16_t ant_port_start = get_first_ant_idx(gNB->enable_analog_das,
                                               frame_parms->nb_antennas_tx / gNB->common_vars.num_beams_period,
                                               rel15_ul_ref->beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
@@ -1112,7 +1129,13 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   stop_meas(&gNB->rx_pusch_init_stats);
 
   start_meas(&gNB->rx_pusch_symbol_processing_stats);
-  int numSymbols = gNB->num_pusch_symbols_per_thread;
+  const bool split_msg3 = inline_msg3 && rel15_ul_ref->nrOfLayers == 1 && rel15_ul_ref->rb_size == 3 &&
+                          rel15_ul_ref->nr_of_symbols >= 3 && gNB->threadPool.len_thr >= 2;
+  /* Send two contiguous ranges to the workers and process the tail locally. */
+  const bool split_data = !inline_msg3 && group_size == 1 && frame_parms->nb_antennas_rx == 1
+                          && gNB->threadPool.len_thr >= 2 && nr_b210_batch_data_pusch(rel15_ul_ref);
+  const int numSymbols = (split_msg3 || split_data) ? CEILIDIV(rel15_ul_ref->nr_of_symbols, 3)
+                                                    : gNB->num_pusch_symbols_per_thread;
   int total_res = 0;
   int const loop_iter = CEILIDIV(rel15_ul_ref->nr_of_symbols, numSymbols);
   puschSymbolProc_t arr[loop_iter];
@@ -1165,7 +1188,10 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
       rdata->map_uci = map_uci;
 
       task_t t = {.func = &nr_pusch_symbol_processing, .args = rdata};
-      pushTpool(&gNB->threadPool, t);
+      if ((inline_msg3 && !split_msg3) || ((split_msg3 || split_data) && task_index == loop_iter - 1))
+        t.func(t.args);
+      else
+        pushTpool(&gNB->threadPool, t);
 
       LOG_D(PHY, "%d.%d Added symbol %d to process, in pipe\n", frame, slot, symbol);
     } else {

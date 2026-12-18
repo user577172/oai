@@ -7,6 +7,7 @@
  */
 
 // [from gNB coding]
+#include <stdlib.h>
 #include "nr_rate_matching.h"
 #include "PHY/CODING/coding_extern.h"
 #include "PHY/CODING/coding_defs.h"
@@ -91,6 +92,9 @@ typedef struct nrLDPC_decoding_parameters_s {
   time_stats_t ts_ldpc_decode;
 } nrLDPC_decoding_parameters_t;
 
+#include "nr_msg3_strong.h"
+#include "nr_b2_data.h"
+
 static void nr_process_decode_segment(void *arg)
 {
   nrLDPC_decoding_parameters_t *rdata = (nrLDPC_decoding_parameters_t *)arg;
@@ -155,6 +159,47 @@ static void nr_process_decode_segment(void *arg)
 
   p_decoderParms->crc_type = crcType(rdata->C, A);
   p_decoderParms->Kprime = lenWithCrc(rdata->C, A);
+  // B2 data profile, single 111-byte QPSK TB. Rate recovery and TB CRC
+  // are identical to the ordinary decoder. No synthetic padding or ACK.
+  if (b2_ready && A == 888 && Kprime == B2_USED && K == B2_K && rdata->C == 1 && p_decoderParms->BG == 2
+      && p_decoderParms->Z == B2_Z && rv_index == 0 && Qm == 2 && E >= B2_USED - B2_OMIT + B2_ROWS
+      && p_decoderParms->Kprime == B2_USED && rdata->d_to_be_cleared) {
+    uint8_t candidate[B2_K / 8] __attribute__((aligned(32)));
+    bool ok = b2_decode_data(rdata->d, candidate)
+              && p_decoderParms->check_crc(candidate, p_decoderParms->Kprime, p_decoderParms->crc_type);
+    static _Thread_local unsigned attempts, passed;
+    attempts++;
+    passed += ok;
+    if (attempts == 1 || attempts % 32 == 0)
+      LOG_I(PHY, "B2_BG2_96 attempts=%u crc_pass=%u fallback=%u\n", attempts, passed, attempts - passed);
+    if (ok) {
+      memcpy(rdata->c, candidate, sizeof(candidate));
+      *rdata->decodeSuccess = true;
+      completed_task_ans(rdata->ans);
+      return;
+    }
+  }
+
+  /* Match the real lab Msg3 transport geometry exactly. The standard rate
+   * recovery and CRC are shared with the iterative decoder. */
+  if (msg3_inverse_ready && A == 80 && Kprime == 96 && K == 160 && rdata->C == 1 &&
+      p_decoderParms->BG == 2 && p_decoderParms->Z == 16 && rv_index == 0 && Qm == 2 && E >= 256) {
+    uint8_t candidate[12];
+    int mode = 0;
+    if (decode_strong_msg3(rdata->d, candidate) &&
+        p_decoderParms->check_crc(candidate, p_decoderParms->Kprime, p_decoderParms->crc_type)) mode = 1;
+    else if (decode_reliable_msg3(rdata->d, candidate) &&
+             p_decoderParms->check_crc(candidate, p_decoderParms->Kprime, p_decoderParms->crc_type)) mode = 2;
+    LOG_I(PHY, "MSG3_SHORT_LDPC used=%d mode=%d A=%d E=%d Z=%d\n", mode != 0, mode, A, E, rdata->Z);
+    if (mode) {
+      memset(rdata->c, 0, K / 8);
+      memcpy(rdata->c, candidate, sizeof(candidate));
+      *rdata->decodeSuccess = true;
+      completed_task_ans(rdata->ans);
+      return;
+    }
+  }
+
 
   // set first 2*Z_c bits to zeros
 
@@ -255,7 +300,12 @@ int nrLDPC_prepare_TB_decoding(nrLDPC_slot_decoding_parameters_t *nrLDPC_slot_de
     memset(&rdata->ts_ldpc_decode, 0, sizeof(rdata->ts_ldpc_decode));
     reset_meas(&rdata->ts_ldpc_decode);
     task_t t = {.func = &nr_process_decode_segment, .args = rdata};
-    pushTpool(nrLDPC_slot_decoding_parameters->threadPool, t);
+    if (t_info->cap == 1 && nrLDPC_TB_decoding_parameters->C == 1 &&
+        getenv("OAI_B210_RA_WORKERS") &&
+        (nrLDPC_TB_decoding_parameters->A <= 256 || (b2_ready && nrLDPC_TB_decoding_parameters->A == 888)))
+      t.func(t.args);
+    else
+      pushTpool(nrLDPC_slot_decoding_parameters->threadPool, t);
 
     LOG_D(PHY, "Added a block to decode, in pipe: %d, rdata->c %p\n", r, rdata->c);
   }

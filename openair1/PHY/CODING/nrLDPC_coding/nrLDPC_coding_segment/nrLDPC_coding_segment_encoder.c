@@ -6,6 +6,7 @@
  * \brief Top-level routines for implementing LDPC encoding of transport channels
  */
 
+#include <stdlib.h>
 #include "nr_rate_matching.h"
 #include "PHY/CODING/coding_extern.h"
 #include "PHY/CODING/coding_defs.h"
@@ -343,7 +344,12 @@ static int nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_s
     perJobImpp->f2 = f2[j];
 
     task_t t = {.func = ldpc8blocks, .args = perJobImpp};
-    pushTpool(nrLDPC_slot_encoding_parameters->threadPool, t);
+    // With a single small code block there is no parallel work to overlap.
+    if (t_info->cap == 1 && nrLDPC_TB_encoding_parameters->C == 1 && (nrLDPC_TB_encoding_parameters->A <= 256 ||
+           (nrLDPC_TB_encoding_parameters->A <= 2048 && getenv("OAI_B210_RA_WORKERS"))))
+      t.func(t.args);
+    else
+      pushTpool(nrLDPC_slot_encoding_parameters->threadPool, t);
   }
   return n_tasks;
 }

@@ -188,6 +188,8 @@ typedef struct gNB_RRC_UE_s {
 
   bool as_security_active;
   bool f1_ue_context_active;
+  uint8_t deferred_cap_ticks; // remaining seconds on the RRC task
+  bool deferred_cap_inflight; // this enquiry has no pending initial context
 
   byte_array_t ue_cap_buffer;
   NR_UE_NR_Capability_t*             UE_Capability_nr;

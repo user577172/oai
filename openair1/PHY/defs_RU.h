@@ -154,6 +154,7 @@ typedef struct {
  int startSymbol;
  int numSymbols;
  task_ans_t *ans;
+  int active_symbols; /* -1 selects the regular RU path */
 } feptx_cmd_t;
 
 #define RU_RX_SLOT_DEPTH 4

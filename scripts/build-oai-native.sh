@@ -23,10 +23,20 @@ HOST_ARCH="$(uname -m)"
 SIMDE_INCLUDE="$ROOT/ext/simde"
 ARCH="${OAI_RISCV_ARCH:-rv64gcv}"
 ABI="${OAI_RISCV_ABI:-lp64d}"
-JOBS="${JOBS:-$(nproc)}"
+JOBS="${JOBS:-}"
 USE_GCC16="${OAI_USE_GCC16:-1}"
 GCC16_ROOT="${OAI_GCC16_ROOT:-$HOME/riscv-toolchain/opt/riscv-gcc16}"
+B2_RVV=0
+# Ubuntu cross packages are unpacked privately. Keep the host and target C libraries separate.
+if [[ "$HOST_ARCH" == x86_64 && "$USE_GCC16" == 1 && -x "$HOME/.local/oai35/stonking/tool/usr/bin/riscv64-linux-gnu-gcc-16" && -z ${OAI_GCC16_ROOT:-} ]]; then
+  B2_RVV=1
+  GCC16_ROOT=$HOME/.local/oai35/stonking/tool/usr
+  OAI_CROSS_PREFIX=${OAI_CROSS_PREFIX:-$HOME/riscv-toolchain/oai-jammy-gcc16}
+  JOBS=${JOBS:-18}
+  export CPM_SOURCE_CACHE=${CPM_SOURCE_CACHE:-$HOME/.cache/cpm}
+fi
 
+JOBS=${JOBS:-$(nproc)}
 [[ "$ARCH" =~ ^rv64.*v ]] || die "本脚本只构建含 V 扩展的 RV64（当前 OAI_RISCV_ARCH=$ARCH）"
 [[ -f "$SIMDE_INCLUDE/simde/x86/gfni.h" ]] || die "缺少项目内 SIMDe 头文件：$SIMDE_INCLUDE"
 
@@ -50,8 +60,14 @@ case "$HOST_ARCH" in
     SYSROOT="$TOOLCHAIN/sysroot"
     BUILD="${OAI_BUILD_DIR:-$ROOT/cmake_targets/ran_build/rv64-cross-kmh-v-release}"
     if [[ "$USE_GCC16" == "1" ]]; then
-      [[ -x "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-gcc" ]] || die "缺少 GCC 16 交叉编译器：$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-gcc"
-      [[ -x "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-g++" ]] || die "缺少 G++ 16 交叉编译器：$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-g++"
+      gcc_prefix="$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-"
+      gcc_suffix=""
+      if [[ -x "$GCC16_ROOT/bin/riscv64-linux-gnu-gcc-16" ]]; then
+        gcc_prefix="$GCC16_ROOT/bin/riscv64-linux-gnu-"
+        gcc_suffix="-16"
+      fi
+      [[ -x "${gcc_prefix}gcc$gcc_suffix" ]] || die "缺少 GCC 16 交叉编译器：${gcc_prefix}gcc$gcc_suffix"
+      [[ -x "${gcc_prefix}g++$gcc_suffix" ]] || die "缺少 G++ 16 交叉编译器：${gcc_prefix}g++$gcc_suffix"
       [[ -f "$SYSROOT/usr/lib/gcc/riscv64-linux-gnu/12/libstdc++.so" ]] || die "sysroot 缺少 jammy libstdc++-12：$SYSROOT/usr/lib/gcc/riscv64-linux-gnu/12/libstdc++.so"
 
       WRAP_DIR="$TOOLCHAIN/gcc16-wrappers"
@@ -79,6 +95,11 @@ case "$HOST_ARCH" in
           -o "$HOST_TOOLS_DIR/_check_vcd" -lm -pthread
       fi
 
+      emulator="$TOOLCHAIN/bin/qemu-riscv64-static"
+      if (( B2_RVV )); then
+        emulator="$GCC16_ROOT/bin/qemu-riscv64"
+        [[ -x "$emulator" ]] || die "缺少 RVV 模拟器：$emulator"
+      fi
       cat <<WRAP_EOF > "$WRAP_DIR/qemu-emu"
 #!/usr/bin/env bash
 prog="\$1"
@@ -91,7 +112,7 @@ case "\$(basename "\$prog")" in
     exec "$HOST_TOOLS_DIR/_check_vcd" "\$@"
     ;;
   *)
-    exec "$TOOLCHAIN/bin/qemu-riscv64-static" -L "$SYSROOT" "\$prog" "\$@"
+    exec "$emulator" -L "$SYSROOT" "\$prog" "\$@"
     ;;
 esac
 WRAP_EOF
@@ -108,13 +129,13 @@ for arg in "\$@"; do
   esac
 done
 if [[ "\$compiling" -eq 1 ]]; then
-  exec "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-gcc" \\
+  exec "${gcc_prefix}gcc$gcc_suffix" \\
     --sysroot="$SYSROOT" \\
     -mcmodel=medany \\
     -isystem "$SYSROOT/usr/include/riscv64-linux-gnu" \\
     "\$@"
 else
-  exec "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-gcc" \\
+  exec "${gcc_prefix}gcc$gcc_suffix" \\
     --sysroot="$SYSROOT" \\
     -mcmodel=medany \\
     -isystem "$SYSROOT/usr/include/riscv64-linux-gnu" \\
@@ -139,7 +160,7 @@ for arg in "\$@"; do
   esac
 done
 if [[ "\$compiling" -eq 1 ]]; then
-  exec "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-g++" \\
+  exec "${gcc_prefix}g++$gcc_suffix" \\
     --sysroot="$SYSROOT" \\
     -mcmodel=medany \\
     -nostdinc++ \\
@@ -149,7 +170,7 @@ if [[ "\$compiling" -eq 1 ]]; then
     -isystem "$SYSROOT/usr/include/riscv64-linux-gnu" \\
     "\$@"
 else
-  exec "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-g++" \\
+  exec "${gcc_prefix}g++$gcc_suffix" \\
     --sysroot="$SYSROOT" \\
     -mcmodel=medany \\
     -nostdinc++ \\
@@ -175,9 +196,9 @@ set(CMAKE_SYSROOT "$SYSROOT")
 set(CMAKE_C_COMPILER "$WRAP_DIR/gcc")
 set(CMAKE_CXX_COMPILER "$WRAP_DIR/g++")
 set(CMAKE_ASM_COMPILER "$WRAP_DIR/gcc")
-set(CMAKE_AR "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-ar")
-set(CMAKE_RANLIB "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-ranlib")
-set(CMAKE_STRIP "$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-strip")
+set(CMAKE_AR "${gcc_prefix}ar")
+set(CMAKE_RANLIB "${gcc_prefix}ranlib")
+set(CMAKE_STRIP "${gcc_prefix}strip")
 set(CMAKE_FIND_ROOT_PATH "$SYSROOT")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
@@ -192,7 +213,7 @@ CMAKE_EOF
 
       CC_BIN="$WRAP_DIR/gcc"
       CXX_BIN="$WRAP_DIR/g++"
-      CROSS_PREFIX="$GCC16_ROOT/bin/riscv64-unknown-linux-gnu-"
+      CROSS_PREFIX="$gcc_prefix"
       cmake_cross_args=(-DCMAKE_TOOLCHAIN_FILE="$TC_CMAKE")
     else
       CC_BIN="$TOOLCHAIN/bin/riscv64-linux-gnu-gcc"
@@ -228,12 +249,12 @@ done
 [[ "$("$CC_BIN" -dumpmachine)" == riscv64* ]] || die "$CC_BIN 不是 RISC-V 编译器"
 ok "模式 $MODE，编译器 $CC_BIN ($("$CC_BIN" --version | head -n 1))"
 
-# 若构建目录中残留了其他编译器（如旧版 gcc-12）的缓存，自动清空以确保全量干净重编
+# 切换编译器时保留既有产物，要求为新工具链单独指定构建目录。
 if [[ -f "$BUILD/CMakeCache.txt" ]]; then
   OLD_CC="$(awk -F= '/^CMAKE_C_COMPILER:/ {print $2; exit}' "$BUILD/CMakeCache.txt" || true)"
   if [[ -n "$OLD_CC" && "$OLD_CC" != "$CC_BIN" ]]; then
-    echo "  [info] 检测到编译器变更 ($OLD_CC -> $CC_BIN)，清理旧构建目录 $BUILD"
-    rm -rf "$BUILD"
+    echo "  [info] 检测到编译器变更 ($OLD_CC -> $CC_BIN)，保留旧构建目录 $BUILD"
+    die "编译器变更。请通过 OAI_BUILD_DIR 指定新的构建目录。"
   fi
 fi
 
@@ -259,6 +280,16 @@ export CFLAGS="${CFLAGS:+$CFLAGS }$ISA_FLAGS -fno-var-tracking-assignments -I$SI
 export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$ISA_FLAGS -fno-var-tracking-assignments -I$SIMDE_INCLUDE"
 export ASFLAGS="${ASFLAGS:+$ASFLAGS }$ISA_FLAGS"
 export LDFLAGS="${LDFLAGS:+$LDFLAGS }$ISA_FLAGS"
+extra=()
+targets=()
+checked=(nr-softmodem nr-uesoftmodem librfsimulator.so libdfts.so libldpc.so libparams_libconfig.so)
+if (( B2_RVV )); then
+  # Use Jammy startup objects. The toolchain's own crt objects require RVA23.
+  LDFLAGS+=" -B$SYSROOT/usr/lib/gcc/riscv64-linux-gnu/12/ -Wl,--as-needed"
+  extra=(-DCMAKE_MODULE_LINKER_FLAGS="$LDFLAGS" -DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS" -DENABLE_TELNETSRV=ON)
+  targets=(--target nr-softmodem oai_usrpdevif coding dfts ldpc ldpc_orig params_libconfig params_yaml telnetsrv nr-uesoftmodem rfsimulator)
+  checked+=(liboai_usrpdevif.so libcoding.so libldpc_orig.so libparams_yaml.so libtelnetsrv.so)
+fi
 export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
 export PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/riscv64-linux-gnu/pkgconfig:$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig"
 if [[ "$MODE" == cross && "$USE_GCC16" == "1" ]]; then
@@ -271,7 +302,7 @@ printf 'OAI root : %s\n构建目录 : %s\nISA      : %s / %s\nsysroot  : %s\n' \
   "$ROOT" "$BUILD" "$ARCH" "$ABI" "$SYSROOT"
 
 "$CMAKE_BIN" -S "$ROOT" -B "$BUILD" -G Ninja \
-  "${cmake_cross_args[@]}" \
+  "${cmake_cross_args[@]}" "${extra[@]}" \
   -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
   -DPKG_CONFIG_EXECUTABLE="$PKG_CONFIG_BIN" \
   -DCMAKE_BUILD_TYPE=Release \
@@ -282,7 +313,7 @@ printf 'OAI root : %s\n构建目录 : %s\nISA      : %s / %s\nsysroot  : %s\n' \
   -DCMAKE_ASM_FLAGS="$ASFLAGS" \
   -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS" \
   -DASN1C_EXEC="$ASN1C" \
-  -DOAI_RISCV_ARCH="$ARCH" \
+  -DOAI_ENABLE_RVV=ON -DOAI_RISCV_ARCH="$ARCH" \
   -DOAI_RISCV_ABI="$ABI" \
   -DOAI_USRP=ON \
   -DUHD_DIR="$SYSROOT/usr/lib/riscv64-linux-gnu/cmake/uhd" \
@@ -294,9 +325,9 @@ printf 'OAI root : %s\n构建目录 : %s\nISA      : %s / %s\nsysroot  : %s\n' \
 
 # T_IDs.h 由 genids 生成；部分目标未声明该依赖，-j 并行时会竞态，先单独生成
 "$CMAKE_BIN" --build "$BUILD" --target generate_T -j 4
-if ! "$CMAKE_BIN" --build "$BUILD" -j "$JOBS"; then
+if ! "$CMAKE_BIN" --build "$BUILD" "${targets[@]}" -j "$JOBS"; then
   echo "并行构建失败，重试一次"
-  "$CMAKE_BIN" --build "$BUILD" -j "$JOBS"
+  "$CMAKE_BIN" --build "$BUILD" "${targets[@]}" -j "$JOBS"
 fi
 
 echo "== 4/4 校验产物 =="
@@ -304,7 +335,7 @@ READELF="${CROSS_PREFIX}readelf"
 OBJDUMP="${CROSS_PREFIX}objdump"
 [[ -x "$READELF" ]] || READELF="$(command -v readelf || true)"
 [[ -x "$OBJDUMP" ]] || OBJDUMP="$(command -v objdump || true)"
-for f in nr-softmodem nr-uesoftmodem librfsimulator.so libdfts.so libldpc.so libparams_libconfig.so; do
+for f in "${checked[@]}"; do
   elf="$BUILD/$f"
   [[ -f "$elf" ]] || die "缺少产物：$elf"
   machine="$("$READELF" -h "$elf" 2>/dev/null | awk -F: '/Machine:/ {gsub(/^ +/,"",$2); print $2}')"
@@ -315,11 +346,14 @@ for f in nr-softmodem nr-uesoftmodem librfsimulator.so libdfts.so libldpc.so lib
   if "$READELF" -A "$elf" 2>/dev/null | grep -q 'Tag_RISCV_arch:.*_v[0-9]'; then
     vflag="V-ext:yes"
   else
-    vflag="V-ext:no"
+    die "$elf 未标记 RVV"
   fi
   rvv_cnt="n/a"
   if [[ -n "$OBJDUMP" && -x "$OBJDUMP" ]]; then
     rvv_cnt="$("$OBJDUMP" -d "$elf" 2>/dev/null | grep -cE '[[:space:]]v(set[i]?vli|le[0-9]|se[0-9])' || true)"
+  fi
+  if (( B2_RVV )) && [[ "$f" == nr-softmodem || "$f" == nr-uesoftmodem ]]; then
+    [[ "$rvv_cnt" =~ ^[1-9][0-9]*$ ]] || die "未在 $elf 中确认 RVV 指令"
   fi
   printf '  [ok] %-24s %10s 字节  %s  RVV(vset/vle/vse):%s\n' "$f" "$(stat -c%s "$elf")" "$vflag" "$rvv_cnt"
 done
@@ -328,5 +362,5 @@ cat <<EOF
 
 BUILD_OK: RVV 构建完成（编译器：$("$CC_BIN" --version | head -n 1)）
   构建目录 : $BUILD
-  打包命令 : cd ~/scope-kmh-minimal4-cachefix-20261110 && ./update_oai.sh $BUILD
+  架构 : $ARCH / $ABI
 EOF

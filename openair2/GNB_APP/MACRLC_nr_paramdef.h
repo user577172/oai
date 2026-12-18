@@ -45,6 +45,8 @@
 #define MACRLC_DL_HARQ_ROUND_MAX             "dl_harq_round_max"
 #define MACRLC_UL_HARQ_ROUND_MAX             "ul_harq_round_max"
 #define MACRLC_MIN_GRANT_PRB                 "min_grant_prb"
+#define MACRLC_UL_GRANT_SPACING "ul_grant_spacing_slots"
+#define MACRLC_UL_GRANT_CAP "ul_grant_max_prb"
 #define MACRLC_IDENTITY_PM                   "identity_precoding_matrix"
 #define MACRLC_ANALOG_BEAMFORMING            "set_analog_beamforming"
 #define MACRLC_BEAM_DURATION                 "beam_duration"
@@ -111,6 +113,8 @@
   {MACRLC_DL_HARQ_ROUND_MAX,           HLP_MACRLC_DL_HARQ_MAX,   0, .u8ptr=NULL,  .defintval=4,               TYPE_UINT8,   0}, \
   {MACRLC_UL_HARQ_ROUND_MAX,           HLP_MACRLC_UL_HARQ_MAX,   0, .u8ptr=NULL,  .defintval=4,               TYPE_UINT8,   0}, \
   {MACRLC_MIN_GRANT_PRB,               HLP_MACRLC_MIN_GRANT_PRB, 0, .u16ptr=NULL, .defintval=5,               TYPE_UINT16,  0}, \
+  {MACRLC_UL_GRANT_SPACING, "Minimum slots between connected UE PUSCH grants", 0, .u16ptr=NULL, .defintval=0, TYPE_UINT16, 0}, \
+  {MACRLC_UL_GRANT_CAP, "Maximum PRBs per new PUSCH grant (0: unlimited)", 0, .u16ptr=NULL, .defintval=0, TYPE_UINT16, 0}, \
   {MACRLC_IDENTITY_PM,                 HLP_MACRLC_IDENTITY_PM,   PARAMFLAG_BOOL, .u8ptr=NULL, .defintval=0,   TYPE_UINT8,   0}, \
   {MACRLC_LOCAL_N_ADDRESS_F1U,         NULL,                     0, .strptr=NULL, .defstrval=NULL,            TYPE_STRING,  0}, \
   {MACRLC_TRANSPORT_S_SHM_PREFIX,      NULL,                     0, .strptr=NULL, .defstrval="nvipc",         TYPE_STRING,  0}, \
@@ -158,6 +162,8 @@
   { .s2 = { config_check_intrange, {1, 8} } }, /* DL max HARQ rounds */ \
   { .s2 = { config_check_intrange, {1, 8} } }, /* UL max HARQ rounds */ \
   { .s5 = { NULL } }, \
+  { .s2 = { config_check_intrange, {0, 1023} } }, /* UL grant spacing */ \
+  { .s2 = { config_check_intrange, {0, 275} } }, /* UL grant PRB cap */ \
   { .s2 = { NULL } }, \
   { .s5 = { NULL } }, \
   { .s5 = { NULL } }, \

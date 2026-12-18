@@ -1,0 +1,26 @@
+{
+  "users": {
+    "rau_tau_timer": 50,
+    "ue_ambr_ul": 40000000,
+    "ue_ambr_dl": 100000000,
+    "access_restriction": 47,
+    "mme_cap": 0,
+    "mmeidentity_idmmeidentity": 1,
+    "RFSP-Index": 0,
+    "urrp_mme": 0
+  },
+  "pdn": {
+    "apn": "oai.ipv4",
+    "pdn_type": "IPv4",
+    "pdn_ipv4": "0.0.0.0",
+    "pdn_ipv6": "0:0:0:0:0:0:0:0",
+    "aggregate_ambr_ul": 50000000,
+    "aggregate_ambr_dl": 100000000,
+    "pgw_id": 3,
+    "qci": 9,
+    "priority_level": 15,
+    "pre_emp_cap": "DISABLED",
+    "pre_emp_vul": "ENABLED",
+    "LIPA-Permissions": "LIPA-only"
+  }
+}

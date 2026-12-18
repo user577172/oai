@@ -119,14 +119,11 @@ void nr_fill_ulsch(PHY_VARS_gNB *gNB,
 
 void nr_schedule_rx_prach(PHY_VARS_gNB *gNB, int SFN, int Slot, nfapi_nr_prach_pdu_t *prach_pdu);
 
-typedef struct rx_prach_out {
-  uint16_t max_preamble;
-  uint16_t max_preamble_energy;
-  uint16_t max_preamble_delay;
-  uint16_t max_preamble_delay_raw; // raw PRACH correlation-bin delay before TA normalization
-} rx_prach_out_t;
+
 rx_prach_out_t rx_nr_prach(const prach_item_t *, int occasion);
 
+void rx_nr_prach_parallel(prach_item_t *p, RU_t *ru);
+bool nr_prach_in_slice(prach_item_t *, NR_DL_FRAME_PARMS *, int, int, int);
 void rx_nr_prach_ru(prach_item_t *, int32_t **, NR_DL_FRAME_PARMS *frame_parms, int N_TA_offset, bool das);
 void rx_nr_prach_ru_rep(prach_item_t *p,
                         int32_t **rxdata,

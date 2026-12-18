@@ -28,6 +28,13 @@
 #define NR_SRS_DETECTION_THRESHOLD 10
 
 #define NUMBER_OF_NR_PRACH_MAX 8
+typedef struct rx_prach_out {
+  uint16_t max_preamble;
+  uint16_t max_preamble_energy;
+  uint16_t max_preamble_delay;
+  uint16_t max_preamble_delay_raw; // raw PRACH correlation-bin delay before TA normalization
+} rx_prach_out_t;
+
 typedef struct {
   int frame;
   int slot;
@@ -45,6 +52,13 @@ typedef struct {
   c16_t (*Xu)[839];
   time_stats_t *rx_prach;
   c16_t (*prach_buf)[NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX][NR_PRACH_SEQ_LEN_L];
+  bool parallel_results;
+  struct {
+    rx_prach_out_t result;
+    int64_t enter_us, detect_us;
+  } occasions[NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX];
+  int64_t ru_begin_us, ru_end_us;
+  int64_t packet_clock[5]; /* B210 start tick, first and last packet CLOCK_MONOTONIC us */
 } prach_item_t;
 
 typedef struct {

@@ -4,6 +4,7 @@
 
 #define _LARGEFILE_SOURCE
 #define _FILE_OFFSET_BITS 64
+extern "C" int nr_b210_direct4_rf_skip(void) __attribute__((weak));
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -26,6 +27,9 @@
 #include <fstream>
 #include <cmath>
 #include <time.h>
+#include "b210_rx_windows.hpp"
+#include "b210_broadcast.hpp"
+extern "C" void nr_b210_rx_complete(int) __attribute__((weak));
 #include "common/utils/LOG/log.h"
 #include "common_lib.h"
 #include "assertions.h"
@@ -81,6 +85,16 @@ typedef struct {
   int num_underflows;
   int num_overflows;
   int num_seq_errors;
+  bool sparse_tx;
+  bool b210_rx_sc8, b210_tx_sc8;
+  int window_period, window_begin, prach_stride;
+  B210RxWindows *window_rx;
+  B210Broadcast *broadcast;
+  int64_t broadcast_bias;
+  int64_t window_clock_ns, window_clock_tick, window_cursor;
+
+  uint64_t window_cycles, window_valid, window_missing;
+  uint64_t sparse_calls, sparse_input, sparse_selected;
   int64_t tx_count;
   int64_t rx_count;
   int wait_for_first_pps;
@@ -284,6 +298,88 @@ static void trx_usrp_start_generic_gpio(usrp_state_t *s)
 /*! \brief Called to start the USRP transceiver. Return 0 if OK, < 0 if error
     @param device pointer to the device structure specific to the RF hardware target
 */
+// This mode uses a single contiguous UL window ending at each TDD period boundary.
+// The receiver keeps slot time through the DL gap, without submitting USB RX transfers there.
+static int64_t mono_ns()
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+static int64_t window_wall_time(const usrp_state_t *s, int64_t tick)
+{
+  return s->window_clock_ns + llround((tick - s->window_clock_tick) * (1e9 / s->sample_rate));
+}
+
+extern "C" int nr_b210_requested_first_symbol(void) __attribute__((weak));
+extern "C" int64_t nr_b210_requested_connected(void) __attribute__((weak));
+extern "C" int64_t nr_b210_requested_feedback(void) __attribute__((weak));
+extern "C" bool nr_b210_quiet_after_msg3(int64_t,int) __attribute__((weak));
+extern "C" bool nr_b210_between_msg1_msg3(int64_t,int) __attribute__((weak));
+static int read_rx_window(usrp_state_t *s, openair0_timestamp_t *timestamp, void *dest, int count)
+{
+  if (nr_b210_prach_slice) nr_b210_prach_slice(0, 0);
+  int32_t *out = static_cast<int32_t *>(dest);
+  const int64_t bias = __atomic_load_n(&s->broadcast_bias, __ATOMIC_ACQUIRE);
+  const int64_t connected_tick = nr_b210_requested_connected ? nr_b210_requested_connected() : 0;
+  const int skip4 = nr_b210_direct4_rf_skip ? nr_b210_direct4_rf_skip() : 0;
+    if (skip4) s->window_cursor += skip4 * INT64_C(7680);
+    else if (!connected_tick && s->broadcast) s->window_cursor = s->broadcast->align_rx(s->window_cursor, bias);
+  *timestamp = s->window_cursor;
+  const int64_t feedback = nr_b210_requested_feedback ? nr_b210_requested_feedback() : 0;
+  if (feedback && count == 7680) {
+    int32_t *prefix = nr_b210_prefix_destination ? nr_b210_prefix_destination() : nullptr;
+    const int received = s->window_rx->copy_feedback(feedback,count,out,prefix);
+    if (received != count) std::fill_n(out,count,0);
+    s->window_cursor += count;
+    if (nr_b210_rx_complete) nr_b210_rx_complete(received == count);
+    return count;
+  }
+  if (nr_b210_connected_rnti && nr_b210_connected_rnti() && count == 7680) {
+    int32_t *prefix = nr_b210_prefix_destination ? nr_b210_prefix_destination() : nullptr;
+    const int received = connected_tick ? s->window_rx->copy_feedback(connected_tick,count,out,prefix,true,nr_b210_requested_first_symbol ? nr_b210_requested_first_symbol() : 0) : 0;
+    if (received != count) std::fill_n(out,count,0);
+    s->window_cursor += count;
+    if (nr_b210_rx_complete) nr_b210_rx_complete(received == count);
+    return count;
+  }
+  if ((nr_b210_between_msg1_msg3 && nr_b210_between_msg1_msg3(s->window_cursor + bias,count)) ||
+      (nr_b210_quiet_after_msg3 && nr_b210_quiet_after_msg3(s->window_cursor + bias,count))) {
+    // Keep logical slot callbacks without waiting for unrelated radio windows.
+    std::fill_n(out,count,0);
+    s->window_cursor += count;
+    if (nr_b210_rx_complete) nr_b210_rx_complete(false);
+    return count;
+  }
+  int good = 0;
+  int pos = 0;
+  while (pos < count) {
+    const int64_t at = s->window_cursor;
+    const int offset = at % s->window_period;
+    const bool uplink = offset >= s->window_begin;
+    const int n = std::min(count - pos, (uplink ? s->window_period : s->window_begin) - offset);
+    int received = uplink ? s->window_rx->copy(at + bias, n, out + pos, s->broadcast && s->broadcast->acquiring()) : -1;
+    if (received <= 0) memset(out + pos, 0, n * sizeof(*out));
+    if (received >= 0) {
+      s->window_valid += received;
+      good += received;
+      s->window_missing += n - received;
+    }
+    if (!offset && (++s->window_cycles % 200 == 1))
+      LOG_I(HW, "B210 L1 RX periods=%lu valid=%lu missing=%lu\n", s->window_cycles, s->window_valid, s->window_missing);
+    s->window_cursor += n;
+    pos += n;
+  }
+  if (nr_b210_rx_complete) nr_b210_rx_complete(good == count);
+  const int64_t end = window_wall_time(s, s->window_cursor + bias);
+  if ((!s->broadcast || !s->broadcast->acquiring()) && end > mono_ns()) {
+    const struct timespec until = {end / 1000000000, end % 1000000000};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR) {}
+  }
+  return count;
+}
+
 static int trx_usrp_start(openair0_device_t *device)
 {
   usrp_state_t *s = (usrp_state_t *)device->priv;
@@ -329,6 +425,21 @@ static int trx_usrp_start(openair0_device_t *device)
 
   LOG_I(HW,"current pps at %f, starting streaming at %f\n",current_pps.get_real_secs(),current_pps.get_real_secs()+1.0);
 
+  if (s->window_period) {
+    const int64_t before = mono_ns();
+    s->window_clock_tick = s->usrp->get_time_now().to_ticks(s->sample_rate);
+    s->window_clock_ns = before + (mono_ns() - before) / 2;
+    s->window_cursor = uhd::time_spec_t(current_pps + 1.0).to_ticks(s->sample_rate);
+    AssertFatal(s->window_cursor % s->window_period == 0, "RX window must divide the PPS epoch\n");
+    s->window_rx = new B210RxWindows(s->usrp, s->rx_stream, s->sample_rate, s->window_period, s->window_begin, s->prach_stride, s->window_cursor, s->window_clock_tick, s->window_clock_ns / 1000);
+    const char *bcch = getenv("OAI_B210_BCCH");
+    if (bcch && !strcmp(bcch, "1") && nr_b210_bcch_tag && nr_b210_bcch_live && nr_b210_prach_only
+        && s->sample_rate == 15360000 && s->sparse_tx
+        && (s->prach_stride == 4 || (s->prach_stride == 2 && getenv("OAI_B210_SINGLE_A2"))))
+      s->broadcast = new B210Broadcast(*s->window_rx, s->tx_stream, 15360000, &s->broadcast_bias, s->b210_tx_sc8);
+    LOG_I(HW, "B210 timed RX begin=%d period=%d epoch=%ld\n", s->window_begin, s->window_period, s->window_cursor);
+    return 0;
+  }
   uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
   cmd.time_spec = uhd::time_spec_t(current_pps+1.0);
   cmd.stream_now = false; // start at constant delay
@@ -350,6 +461,10 @@ static void trx_usrp_send_end_of_burst(usrp_state_t *s)
 
 static void trx_usrp_finish_rx(usrp_state_t *s)
 {
+  delete s->broadcast;
+  s->broadcast = nullptr;
+  delete s->window_rx;
+  s->window_rx = nullptr;
   /* finish rx by sending STREAM_MODE_STOP_CONTINUOUS */
   uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
   s->rx_stream->issue_stream_cmd(cmd);
@@ -448,6 +563,32 @@ static void trx_usrp_end(openair0_device_t *device)
   device->trx_write_init = NULL;
 }
 
+// Zero padding has no signal energy. Keep one guard block on either
+// side of the occupied region so RF burst edges are outside the waveform.
+extern "C" int nr_msg4_burst_samples(unsigned,int) __attribute__((weak));
+struct tx_window {
+  int offset;
+  int size;
+};
+
+static tx_window b210_tx_window(const uint32_t *iq, int count)
+{
+  static constexpr int block = 128;
+  static const uint32_t zero[block] = {};
+  int first = 0;
+  while (count - first >= block && memcmp(iq + first, zero, sizeof(zero)) == 0)
+    first += block;
+  if (count - first < block && memcmp(iq + first, zero, (count - first) * sizeof(*iq)) == 0)
+    return {0, 0};
+
+  int end = count;
+  while (end - first >= block && memcmp(iq + end - block, zero, sizeof(zero)) == 0)
+    end -= block;
+  first = std::max(first - block, 0);
+  end = std::min(end + block, count);
+  return {first, end - first};
+}
+
 /*! \brief Called to send samples to the USRP RF target
       @param device pointer to the device structure specific to the RF hardware target
       @param timestamp The timestamp at which the first sample MUST be sent
@@ -506,10 +647,41 @@ static int trx_usrp_write(openair0_device_t *device,
      last_packet_state  = true;
     }
 
+    const int requested = nsamps;
+    int offset = 0;
+    if (s->sparse_tx && nsamps > 0) {
+      const unsigned tc = nr_b210_current_msg4 ? nr_b210_current_msg4() : 0;
+    const int planned = cc==1 && tc && nr_msg4_burst_samples ? nr_msg4_burst_samples(tc,nsamps) : 0;
+    const tx_window window = planned > 0 && planned <= nsamps ? tx_window{0,planned} :
+                             b210_tx_window(static_cast<const uint32_t *>(buff[0]), nsamps);
+      offset = window.offset;
+      nsamps = window.size;
+      s->sparse_input += requested;
+      s->sparse_selected += nsamps;
+      if ((++s->sparse_calls % 32768) == 0)
+        LOG_I(HW, "B210 sparse TX: %lu/%lu IQ samples selected\n", s->sparse_selected, s->sparse_input);
+      if (!nsamps)
+        return requested;
+      timestamp += offset;
+    if (s->broadcast) {
+      if (s->broadcast->consume(timestamp, static_cast<const int32_t *>(buff[0]) + offset, nsamps))
+        return requested;
+      timestamp += __atomic_load_n(&s->broadcast_bias, __ATOMIC_ACQUIRE);
+    }
+      first_packet_state = last_packet_state = true;
+    }
+
     if (usrp_tx_thread == 0) {
       s->tx_md.has_time_spec = true;
       s->tx_md.start_of_burst = (s->tx_count == 0) ? true : first_packet_state;
       s->tx_md.end_of_burst = last_packet_state;
+    // Sample the actual device clock for a few non-empty bursts. Keep the USB
+    // control transactions off the normal hot path once the initial sample is taken.
+    if (s->window_period && (s->tx_count <= 4 || s->tx_count % 256 == 0)) {
+      const auto now = s->usrp->get_time_now().to_ticks(s->sample_rate);
+      LOG_I(HW, "B210 timed TX burst=%ld n=%d lead_us=%.1f\n", s->tx_count, nsamps,
+            (timestamp - int64_t(now)) * (1e6 / s->sample_rate));
+    }
       s->tx_md.time_spec = uhd::time_spec_t::from_ticks(timestamp, s->sample_rate);
       s->tx_count++;
 
@@ -521,13 +693,13 @@ static int trx_usrp_write(openair0_device_t *device,
 
         ret = (int)s->tx_stream->send(buff_ptrs, nsamps, s->tx_md);
       } else {
-        ret = (int)s->tx_stream->send(buff[0], nsamps, s->tx_md);
+        ret = (int)s->tx_stream->send(static_cast<const uint32_t *>(buff[0]) + offset, nsamps, s->tx_md);
       }
 
       if (ret != nsamps) {
         LOG_E(HW, "[xmit] tx samples %d != %d\n", ret, nsamps);
       }
-      return ret;
+      return ret == nsamps ? requested : ret;
     } else {
       pthread_mutex_lock(&write_thread->mutex_write);
 
@@ -686,6 +858,7 @@ static void trx_usrp_write_reset(openair0_thread_t *wt) {
 static int trx_usrp_read(openair0_device_t *device, openair0_timestamp_t *ptimestamp, void **buff, int nsamps, int cc)
 {
   usrp_state_t *s = (usrp_state_t *)device->priv;
+  if (s->window_period) return read_rx_window(s, ptimestamp, buff[0], nsamps);
   int samples_received=0;
   static int read_count = 0;
 
@@ -1053,6 +1226,27 @@ extern "C" {
       LOG_I(HW,"Checking for USRP with args %s\n",openair0_cfg[0].sdr_addrs);
     }
 
+    uhd::device_addr_t selected(args);
+    if (selected.has_key("oai_rx_period")) {
+    s->window_period = selected.cast<int>("oai_rx_period", 0);
+    s->window_begin = selected.cast<int>("oai_rx_begin", 0);
+    AssertFatal(s->window_begin > 0 && s->window_begin < s->window_period, "invalid B210 RX window\n");
+    s->prach_stride = selected.cast<int>("oai_prach_stride", 1);
+    AssertFatal(s->prach_stride >= 1 && s->prach_stride <= 32, "invalid PRACH window stride\n");
+    if (selected.has_key("oai_prach_stride")) selected.pop("oai_prach_stride");
+    selected.pop("oai_rx_period");
+    selected.pop("oai_rx_begin");
+    args = selected.to_string();
+  }
+  if (selected.has_key("oai_rx_sc8")) {
+      s->b210_rx_sc8 = selected.cast<int>("oai_rx_sc8", 0) != 0;
+      selected.pop("oai_rx_sc8");
+    }
+    if (selected.has_key("oai_sparse_tx")) {
+      s->sparse_tx = selected.cast<int>("oai_sparse_tx", 0) != 0;
+      selected.pop("oai_sparse_tx");
+      args = selected.to_string();
+    }
     uhd::device_addrs_t device_adds = uhd::device::find(args);
 
     if (device_adds.size() == 0) {
@@ -1082,7 +1276,19 @@ extern "C" {
       device->type = USRP_B200_DEV;
       usrp_master_clock = 30.72e6;
       args += boost::str(boost::format(",master_clock_rate=%f") % usrp_master_clock);
-      args += ",num_send_frames=256,num_recv_frames=256, send_frame_size=7680, recv_frame_size=7680" ;
+      uhd::device_addr_t transport(args);
+      if (!transport.has_key("num_send_frames")) transport["num_send_frames"] = "256";
+      if (!transport.has_key("num_recv_frames")) transport["num_recv_frames"] = "256";
+      const char *sc8 = std::getenv("OAI_B210_TX_SC8");
+      s->b210_tx_sc8 = s->b210_rx_sc8 && s->sparse_tx && openair0_cfg[0].tx_num_channels == 1 && (!sc8 || atoi(sc8));
+      if (!transport.has_key("send_frame_size")) {
+        const char *frame = std::getenv("OAI_B210_TX_FRAME");
+        int bytes = frame ? atoi(frame) : (s->b210_tx_sc8 ? 16016 : 7680);
+        AssertFatal(bytes >= 512 && bytes < 16384 && bytes % 8 == 0 && bytes % 1024, "Invalid B210 TX frame\n");
+        transport["send_frame_size"] = std::to_string(bytes);
+      }
+      if (!transport.has_key("recv_frame_size")) transport["recv_frame_size"] = "7680";
+      args = transport.to_string();
     }
 
     if (device_adds[0].get(type_str) == "n3xx") {
@@ -1441,10 +1647,20 @@ extern "C" {
     default:
       AssertFatal(1 == 0, "Shouldn't be here\n");
   }
+  AssertFatal(!s->sparse_tx || (device->type == USRP_B200_DEV && usrp_tx_thread == 0 && openair0_cfg[0].tx_num_channels == 1),
+              "oai_sparse_tx requires a single TX channel and synchronous B2xx streaming\n");
+  AssertFatal(!s->window_period || (device->type == USRP_B200_DEV && openair0_cfg[0].rx_num_channels == 1),
+              "timed RX windows require single-channel B2xx\n");
   register_oai_converters(rxshift);
 
   // create tx & rx streamer
-  uhd::stream_args_t stream_args_rx("sc16_oai", "sc16");
+  AssertFatal(!s->b210_rx_sc8 || (device->type == USRP_B200_DEV && openair0_cfg[0].rx_num_channels == 1),
+              "oai_rx_sc8 requires single-channel B2xx RX\n");
+  uhd::stream_args_t stream_args_rx("sc16_oai", s->b210_rx_sc8 ? "sc8" : "sc16");
+  if (s->b210_rx_sc8) {
+    stream_args_rx.args["peak"] = "0.25";
+    LOG_I(HW, "B210 RX wire format sc8, peak 0.25\n");
+  }
   for (int i = 0; i<openair0_cfg[0].rx_num_channels; i++) {
     LOG_I(HW,"setting rx channel %d\n",i+choffset);
     stream_args_rx.channels.push_back(i+choffset);
@@ -1463,7 +1679,11 @@ extern "C" {
   LOG_I(HW,"rx_max_num_samps %zu\n",
         s->rx_stream->get_max_num_samps());
 
-  uhd::stream_args_t stream_args_tx("sc16_oai", "sc16");
+  uhd::stream_args_t stream_args_tx("sc16_oai", s->b210_tx_sc8 ? "sc8" : "sc16");
+  if (s->b210_tx_sc8) {
+    stream_args_tx.args["peak"] = "1.0";
+    LOG_I(HW, "B210 TX sc8 peak=1 RVV BCCH prepack\n");
+  }
 
   for (int i = 0; i<openair0_cfg[0].tx_num_channels; i++)
     stream_args_tx.channels.push_back(i+choffset);
@@ -1482,6 +1702,12 @@ extern "C" {
   }
 
   for (int i=0; i<openair0_cfg[0].rx_num_channels; i++) {
+    const char *antenna = getenv("OAI_B210_RX_ANTENNA");
+    if (device->type == USRP_B200_DEV && antenna && *antenna) {
+      const auto ports = s->usrp->get_rx_antennas(i+choffset);
+      AssertFatal(std::find(ports.begin(), ports.end(), antenna) != ports.end(), "Unknown B210 RX antenna %s\n", antenna);
+      s->usrp->set_rx_antenna(antenna, i+choffset);
+    }
     LOG_I(HW,"RX Channel %d\n",i);
     LOG_I(HW,"  Actual RX sample rate: %fMSps...\n",s->usrp->get_rx_rate(i+choffset)/1e6);
     LOG_I(HW,"  Actual RX frequency: %fGHz...\n", s->usrp->get_rx_freq(i+choffset)/1e9);

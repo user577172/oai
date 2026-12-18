@@ -408,6 +408,16 @@ static void sctp_handle_new_association_req(const instance_t instance,
     events.sctp_partial_delivery_event = 1;
 
     /* as above */
+    const char *immediate_sack = getenv("OAI_N2_IMMEDIATE_SACK");
+    if (requestor == TASK_NGAP && immediate_sack && strcmp(immediate_sack, "1") == 0) {
+      // A short-lived AMF DATA chunk can expire while an earlier small chunk
+      // is waiting for its delayed SACK. Scope immediate ACKs to this N2 socket.
+      const struct sctp_sack_info sack = {.sack_delay = 10, .sack_freq = 1};
+      if (setsockopt(sd, serv->ai_protocol, SCTP_DELAYED_SACK, &sack, sizeof(sack)) < 0)
+        SCTP_WARN("N2 immediate SACK failed: %s\n", strerror(errno));
+      else
+        LOG_I(SCTP, "N2 immediate SACK enabled (frequency 1, delay 10 ms)\n");
+    }
     ret = setsockopt(sd, serv->ai_protocol, SCTP_EVENTS, &events, 8);
     AssertFatal(ret == 0, "setsockopt() IPPROTO_SCTP_EVENTS failed: %s\n", strerror(errno));
 
