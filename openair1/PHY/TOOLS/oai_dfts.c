@@ -3170,8 +3170,17 @@ static void dft_mixed_radix_c16_scaled_strided(const c16_t *src, int stride, c16
   AssertFatal(false, "Unsupported mixed-radix DFT factorization for N=%d\n", N);
 }
 
+#if defined(__riscv_vector) && !defined(OAI_FFTW512)
+#include "kmh35_fft.h"
+#endif
 static void dft_mixed_radix_c16_scaled(const c16_t *src, c16_t *dst, int N, dft_dir_t dir)
 {
+#if defined(__riscv_vector) && !defined(OAI_FFTW512)
+  if (N == 256 || N == 512) {
+    kmh35_fft((const int16_t *)src, (int16_t *)dst, N, dir == DFT_DIR_INVERSE);
+    return;
+  }
+#endif
 #ifdef OAI_FFTW512
   if (N == 256 || N == 512) {
     transform_fftw(src, dst, N, dir);

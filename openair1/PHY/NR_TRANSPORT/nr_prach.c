@@ -453,6 +453,90 @@ static struct {
   } done[3];
 } stream;
 
+// One radio thread and the RU may finish a four-repetition RO0 in either order.
+// Under fragment_lock, accept only the same geometry, tick, bins and decision.
+static void verify_ro0(unsigned generation, int64_t tick, bool ru, const c16_t *fd, rx_prach_out_t result)
+{
+  static struct {
+    unsigned generation;
+    int64_t tick;
+    bool ru;
+    c16_t fd[139];
+    rx_prach_out_t result;
+  } pending[8];
+  if (tick <= 0 || !stream.active || stream.disabled || stream.verify || generation != stream.generation)
+    return;
+  unsigned slot = (tick / 76800 / 4) % 8;
+  if (pending[slot].generation == generation && pending[slot].tick == tick && pending[slot].ru != ru) {
+    if (!memcmp(fd, pending[slot].fd, sizeof(pending[slot].fd)) && !memcmp(&result, &pending[slot].result, sizeof(result))) {
+      stream.verify = 1;
+      LOG_I(PHY, "PRACH_STREAM verified RO0 tick=%ld ru_last=%d\n", tick, ru);
+    }
+    return;
+  }
+  pending[slot].generation = generation;
+  pending[slot].tick = tick;
+  pending[slot].ru = ru;
+  memcpy(pending[slot].fd, fd, sizeof(pending[slot].fd));
+  pending[slot].result = result;
+}
+
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#endif
+
+// Keep the existing signed mean, including truncation towards zero for odd sums.
+static inline void a2_pair_mean(const c16_t *a, const c16_t *b, c16_t *restrict pair)
+{
+#ifdef __riscv_vector
+  for (int j = 0; j < 1024;) {
+    size_t n = __riscv_vsetvl_e16m2(1024 - j);
+    vint16m2_t x = __riscv_vle16_v_i16m2((const int16_t *)a + j, n);
+    vint16m2_t y = __riscv_vle16_v_i16m2((const int16_t *)b + j, n);
+    vint32m4_t s = __riscv_vwadd_vv_i32m4(x, y, n);
+    s = __riscv_vsub_vv_i32m4(s, __riscv_vsra_vx_i32m4(s, 31, n), n);
+    __riscv_vse16_v_i16m2((int16_t *)pair + j, __riscv_vnsra_wx_i16m2(s, 1, n), n);
+    j += n;
+  }
+#else
+  for (int j = 0; j < 512; ++j) {
+    pair[j].r = ((int)a[j].r + b[j].r) / 2;
+    pair[j].i = ((int)a[j].i + b[j].i) / 2;
+  }
+#endif
+}
+
+// One antenna, one root, short A2, contiguous allocation, eight preambles.
+// Feed the allocated bins directly into the correlation, then score only
+// the same delay bins as rx_nr_prach, retaining the dB tie break.
+static rx_prach_out_t a2_pair_detect(c16_t *pair, const c16_t *root, int k, int ncs)
+{
+  c16_t spectrum[512] __attribute__((aligned(64)));
+  c16_t bins[256] __attribute__((aligned(64)));
+  c16_t delay[256] __attribute__((aligned(64)));
+  dft(DFT_512, (int16_t *)pair, (int16_t *)spectrum, 1);
+  for (int j = 0; j < 139; ++j)
+    bins[j] = c16MulConjShift(root[j], spectrum[k + j], 15);
+  memset(bins + 139, 0, (256 - 139) * sizeof(c16_t));
+  idft(IDFT_256, (int16_t *)bins, (int16_t *)delay, 1);
+  rx_prach_out_t out = {0};
+  const int width = (ncs << 8) / 139;
+  for (int p = 0; p < 8; ++p) {
+    const int start = p ? ((139 - p * ncs) << 8) / 139 : 0;
+    for (int i = 0; i < width; i++) {
+      c16_t v = delay[start + i];
+      const int e = dB_fixed_times10(squaredMod(v) >> 8);
+      if (e > out.max_preamble_energy || (e == out.max_preamble_energy && i < out.max_preamble_delay_raw)) {
+        out.max_preamble = p;
+        out.max_preamble_energy = e;
+        out.max_preamble_delay_raw = i;
+      }
+    }
+  }
+  out.max_preamble_delay = (out.max_preamble_delay_raw + 1U) / 2U;
+  return out;
+}
+
 static void process_b210_prach_fragment(int64_t tick, const int32_t *iq, int count, int oc, bool preview)
 {
   extern bool nr_b210_plan_wants(int64_t) __attribute__((weak));
@@ -509,17 +593,20 @@ static void process_b210_prach_fragment(int64_t tick, const int32_t *iq, int cou
     if (pa && pb && pa < 2*pb && pb < 2*pa && cross > 0
         && (double)cross * cross > 0.36 * (double)pa * pb) {
       c16_t folded[512] __attribute__((aligned(32)));
-      for (int j = 0; j < 512; ++j) {
-        folded[j].r = ((int)a[j].r + b[j].r) / 2;
-        folded[j].i = ((int)a[j].i + b[j].i) / 2;
+      a2_pair_mean(a, b, folded);
+      rx_prach_out_t hit;
+      const int ncs = w.model.pdu.num_cs;
+      if (w.q.k >= 0 && w.q.k + 139 <= 512 && ncs > 0 && 8 * ncs <= 139 && b210_ra_preamble_count() == 8) {
+        hit = a2_pair_detect(folded, w.root[0], w.q.k, ncs);
+      } else {
+        memset(w.solo[0][0], 0, 139 * sizeof(c16_t));
+        combine_rep(&w.q, folded, w.solo[0][0]);
+        time_stats_t stats = {0};
+        w.model.rx_prach = &stats;
+        w.model.prach_buf = w.solo;
+        hit = rx_nr_prach(&w.model, 0);
+        w.model.prach_buf = w.fd;
       }
-      memset(w.solo[0][0],0,139*sizeof(c16_t));
-      combine_rep(&w.q,folded,w.solo[0][0]);
-      time_stats_t stats = {0};
-      w.model.rx_prach = &stats;
-      w.model.prach_buf = w.solo;
-      const rx_prach_out_t hit = rx_nr_prach(&w.model,0);
-      w.model.prach_buf = w.fd;
       const int64_t complete = prach_monotonic_us();
       nr_b210_plan_detect(tick,hit.max_preamble,hit.max_preamble_delay,hit.max_preamble_energy - 60);
       if (hit.max_preamble_energy > 250)
@@ -556,6 +643,8 @@ static void process_b210_prach_fragment(int64_t tick, const int32_t *iq, int cou
   rx_prach_out_t result = rx_nr_prach(&w.model, oc);
   const int64_t end = prach_monotonic_us();
   pthread_mutex_lock(&fragment_lock);
+  if (oc == 0 && !stream.verify)
+    verify_ro0(w.generation, tick, false, w.fd[0][0], result);
   const bool verified = stream.verify && !stream.disabled && stream.active && w.generation == stream.generation;
   if (stream.active && w.generation == stream.generation) {
     stream.done[oc].tick = tick;
@@ -592,6 +681,7 @@ void rx_nr_prach_parallel(prach_item_t *p, RU_t *ru)
   const int duration = get_nr_prach_duration(p->pdu.prach_format);
   const bool eligible = count == 3 && p->nb_rx == 1 && p->slot == 19 && p->pdu.prach_start_symbol == 0
       && p->prach_sequence_length && !p->restricted_set && getenv("OAI_B210_STREAM_PRACH");
+  unsigned verification_generation = 0;
   int reuse = 0;
   if (eligible && !stream.disabled) {
     pthread_mutex_lock(&fragment_lock);
@@ -609,6 +699,8 @@ void rx_nr_prach_parallel(prach_item_t *p, RU_t *ru)
       stream.params[oc] = q;
     }
     if (same && p->packet_clock[1]) {
+      if (!stream.verify)
+        verification_generation = stream.generation;
       for (int oc = 0; oc < count; ++oc) {
         if (stream.done[oc].generation != stream.generation || stream.done[oc].tick != p->packet_clock[0]) continue;
         memcpy(p->prach_buf[0][oc], stream.done[oc].fd, sizeof(stream.done[oc].fd));
@@ -628,9 +720,10 @@ void rx_nr_prach_parallel(prach_item_t *p, RU_t *ru)
       stream.active = false;
       memset(stream.done, 0, sizeof(stream.done));
     }
+    const bool verified = stream.verify;
     pthread_mutex_unlock(&fragment_lock);
     if (reuse) {
-      if (!stream.verify) checked = 0;
+      if (!verified) checked = 0;
       static unsigned reports;
       if (reports++ < 32) LOG_I(PHY,"PRACH_STREAM tick=%ld mask=%x before_last_us=%ld\n",p->packet_clock[0],reuse,
             p->packet_clock[2]-p->occasions[__builtin_ctz((unsigned)reuse)].detect_us);
@@ -669,6 +762,11 @@ void rx_nr_prach_parallel(prach_item_t *p, RU_t *ru)
     if (!equal)
       memcpy(p->prach_buf, reference.prach_buf, p->nb_rx * sizeof(*p->prach_buf));
     free(reference.prach_buf);
+  }
+  if (verification_generation && !reuse && checked > 0) {
+    pthread_mutex_lock(&fragment_lock);
+    verify_ro0(verification_generation, p->packet_clock[0], true, p->prach_buf[0][0], p->occasions[0].result);
+    pthread_mutex_unlock(&fragment_lock);
   }
   p->parallel_results = checked > 0;
 }

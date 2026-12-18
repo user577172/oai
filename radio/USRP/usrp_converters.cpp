@@ -7,6 +7,7 @@
 #include <utility>
 #include <simde/x86/avx512.h>
 #include "usrp_converters.hpp"
+#include "tx8.hpp"
 #ifdef __riscv_vector
 #include <riscv_vector.h>
 #endif
@@ -347,9 +348,25 @@ public:
   }
 };
 
+class b210_sc8_tx_converter : public uhd::convert::converter {
+ public:
+  void set_scalar(double) override {}
+  void operator()(const input_type& in, const output_type& out, size_t count) override
+  {
+    if (b210_active_cache && b210_active_cache->copy(in[0], out[0], count))
+      return;
+    b210_tx_pack8(static_cast<const int16_t *>(in[0]), static_cast<int8_t *>(out[0]), count);
+  }
+};
+
 void register_oai_converters(int rxshift)
 {
   if (rxshift == 4) {
+    uhd::convert::id_type tx;
+    tx.input_format = CPU_FORMAT_OAI;
+    tx.output_format = "sc8_item32_le";
+    tx.num_inputs = tx.num_outputs = 1;
+    uhd::convert::register_converter(tx, [](){ return uhd::convert::converter::sptr(new b210_sc8_tx_converter); }, 100);
     uhd::convert::id_type rx;
     rx.input_format = "sc8_item32_le";
     rx.output_format = "sc16_oai";

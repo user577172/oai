@@ -86,7 +86,7 @@ typedef struct {
   int num_overflows;
   int num_seq_errors;
   bool sparse_tx;
-  bool b210_rx_sc8;
+  bool b210_rx_sc8, b210_tx_sc8;
   int window_period, window_begin, prach_stride;
   B210RxWindows *window_rx;
   B210Broadcast *broadcast;
@@ -436,7 +436,7 @@ static int trx_usrp_start(openair0_device_t *device)
     if (bcch && !strcmp(bcch, "1") && nr_b210_bcch_tag && nr_b210_bcch_live && nr_b210_prach_only
         && s->sample_rate == 15360000 && s->sparse_tx
         && (s->prach_stride == 4 || (s->prach_stride == 2 && getenv("OAI_B210_SINGLE_A2"))))
-      s->broadcast = new B210Broadcast(*s->window_rx, s->tx_stream, 15360000, &s->broadcast_bias);
+      s->broadcast = new B210Broadcast(*s->window_rx, s->tx_stream, 15360000, &s->broadcast_bias, s->b210_tx_sc8);
     LOG_I(HW, "B210 timed RX begin=%d period=%d epoch=%ld\n", s->window_begin, s->window_period, s->window_cursor);
     return 0;
   }
@@ -1279,7 +1279,14 @@ extern "C" {
       uhd::device_addr_t transport(args);
       if (!transport.has_key("num_send_frames")) transport["num_send_frames"] = "256";
       if (!transport.has_key("num_recv_frames")) transport["num_recv_frames"] = "256";
-      if (!transport.has_key("send_frame_size")) transport["send_frame_size"] = "7680";
+      const char *sc8 = std::getenv("OAI_B210_TX_SC8");
+      s->b210_tx_sc8 = s->b210_rx_sc8 && s->sparse_tx && openair0_cfg[0].tx_num_channels == 1 && (!sc8 || atoi(sc8));
+      if (!transport.has_key("send_frame_size")) {
+        const char *frame = std::getenv("OAI_B210_TX_FRAME");
+        int bytes = frame ? atoi(frame) : (s->b210_tx_sc8 ? 16016 : 7680);
+        AssertFatal(bytes >= 512 && bytes < 16384 && bytes % 8 == 0 && bytes % 1024, "Invalid B210 TX frame\n");
+        transport["send_frame_size"] = std::to_string(bytes);
+      }
       if (!transport.has_key("recv_frame_size")) transport["recv_frame_size"] = "7680";
       args = transport.to_string();
     }
@@ -1672,7 +1679,11 @@ extern "C" {
   LOG_I(HW,"rx_max_num_samps %zu\n",
         s->rx_stream->get_max_num_samps());
 
-  uhd::stream_args_t stream_args_tx("sc16_oai", "sc16");
+  uhd::stream_args_t stream_args_tx("sc16_oai", s->b210_tx_sc8 ? "sc8" : "sc16");
+  if (s->b210_tx_sc8) {
+    stream_args_tx.args["peak"] = "1.0";
+    LOG_I(HW, "B210 TX sc8 peak=1 RVV BCCH prepack\n");
+  }
 
   for (int i = 0; i<openair0_cfg[0].tx_num_channels; i++)
     stream_args_tx.channels.push_back(i+choffset);

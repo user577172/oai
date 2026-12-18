@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-CSSL-1.0
 #pragma once
 #include <array>
+#include "tx8.hpp"
 #include <atomic>
 #include <pthread.h>
 #include <sched.h>
@@ -29,7 +30,8 @@ extern "C" void nr_b210_plan_budget(int64_t) __attribute__((weak));
 extern "C" void nr_b210_forget_radio(void *) __attribute__((weak));
 extern "C" void nr_b210_store_wave(void *,size_t (*)(void *,int64_t,int64_t,const int32_t *,size_t,int),int64_t,int64_t,const int32_t *,size_t) __attribute__((weak));
 class B210Broadcast {
-  struct Burst { int tag; std::vector<int32_t> iq; };
+  struct Burst { int tag; std::vector<int32_t> iq; B210TxCache cache{}; };
+  const bool pack8;
   using Calendar = std::map<int64_t,Burst>;
   B210RxWindows &time_source;
   const uhd::tx_streamer::sptr tx;
@@ -84,10 +86,17 @@ class B210Broadcast {
     uint64_t sent=0, ack=0, late=0, under=0, short_tx=0, skipped=0;
     try {
       pthread_setname_np(pthread_self(), "b210-bcch");
+    const char *priority = std::getenv("OAI_B210_BCCH_PRIO");
+    const int prio = std::clamp(priority ? atoi(priority) : 28, 0, 80);
+    const char *ahead = std::getenv("OAI_B210_BCCH_LEAD_US");
+    const auto ahead_us = std::clamp(ahead ? atoi(ahead) : 16000, 1000, 19000);
+    const auto spp = tx->get_max_num_samps();
+    fprintf(stderr, "BCCH_CONFIG prepack=%d spp=%zu lead_us=%d prio=%d\n", int(pack8), spp, ahead_us, prio);
     if (std::getenv("OAI_B210_PLAN_RAR")) {
       sched_param param{};
-      const int err = pthread_setschedparam(pthread_self(),SCHED_OTHER,&param);
-      if (err) std::cerr << "B210 fair scheduler failed: " << err << std::endl;
+      param.sched_priority = prio;
+      const int err = pthread_setschedparam(pthread_self(),prio ? SCHED_RR : SCHED_OTHER,&param);
+      if (err) std::cerr << "B210 BCCH scheduler failed: " << err << std::endl;
     }
       cpu_set_t cpus; CPU_ZERO(&cpus); CPU_SET(2,&cpus); pthread_setaffinity_np(pthread_self(),sizeof(cpus),&cpus);
       const int64_t anchor = clock_tick();
@@ -105,8 +114,8 @@ class B210Broadcast {
         const bool connected = nr_b210_connected_rnti && nr_b210_connected_rnti();
       if (connected != priority_connected) {
         sched_param policy{};
-        policy.sched_priority = connected ? 22 : 0;
-        const int err = pthread_setschedparam(pthread_self(),connected ? SCHED_RR : SCHED_OTHER,&policy);
+        policy.sched_priority = connected ? 22 : prio;
+        const int err = pthread_setschedparam(pthread_self(),policy.sched_priority ? SCHED_RR : SCHED_OTHER,&policy);
         if (err) fprintf(stderr,"CONNECTED_TX priority=%d error=%d\n",policy.sched_priority,err);
         priority_connected = connected;
       }
@@ -128,7 +137,7 @@ class B210Broadcast {
       // later broadcast opportunities beyond it while the MAC is producing the next grant.
       // Keep one SSB period of headroom on the connected link during USB stalls.
       // A queued grant bounds further broadcast lookahead in chronological order.
-      const int64_t lead = connected ? (has_pending ? rate / 10 : rate / 40) : rate / 80;
+      const int64_t lead = connected ? (has_pending ? rate / 10 : rate / 40) : rate * ahead_us / 1000000;
         if (target-now>lead) {
           const int64_t us=std::min<int64_t>(1500, (target-now-lead+rate/500)*1000000/rate);
           std::this_thread::sleep_for(std::chrono::microseconds(us)); continue;
@@ -200,7 +209,9 @@ class B210Broadcast {
           md.time_spec=uhd::time_spec_t::from_ticks(target,rate);
                 const bool first = !sent && !short_tx;
                 const auto submit = std::chrono::steady_clock::now();
+                const B210TxScope cache(b.cache);
                 const auto n = tx->send(b.iq.data(), b.iq.size(), md, 0.05);
+                const auto done = std::chrono::steady_clock::now();
                 if (n) last_queued_end = target + n;
           if (dynamic && connected && n) {
             recent[recent_next] = {target, n, nr_b210_connected_rnti()};
@@ -208,6 +219,11 @@ class B210Broadcast {
           }
                 sending.unlock();
                 if (n == b.iq.size()) ++sent; else ++short_tx;
+                if (sent <= 8 || sent % 128 == 0) {
+                  auto us = std::chrono::duration_cast<std::chrono::microseconds>(done - submit).count();
+                  fprintf(stderr, "BCCH_TIME tag=%d n=%zu fragments=%zu send_us=%lld remain_us=%lld\n", b.tag, n,
+                          (n+spp-1)/spp, (long long)us, (long long)((target-now)*1000000/rate-us));
+                }
                 if (first) std::cerr << "B210 BCCH submit target=" << target << " now=" << now << std::endl;
                 if (dynamic) fprintf(stderr, "RA_TIME uhd_send_us=%lld target=%lld\n",
                                      (long long)std::chrono::duration_cast<std::chrono::microseconds>(submit.time_since_epoch()).count(), (long long)target);
@@ -263,7 +279,7 @@ class B210Broadcast {
     std::cerr<<"B210 BCCH worker stopped sent="<<sent<<" ack="<<ack<<" late="<<late<<" missed="<<skipped<<std::endl;
   }
 public:
-  B210Broadcast(B210RxWindows &clock, uhd::tx_streamer::sptr t, int64_t fs, int64_t *offset):time_source(clock),tx(t),rate(fs),cycle(fs*1024/100),bias(offset) {}
+  B210Broadcast(B210RxWindows &clock, uhd::tx_streamer::sptr t, int64_t fs, int64_t *offset, bool sc8):pack8(sc8),time_source(clock),tx(t),rate(fs),cycle(fs*1024/100),bias(offset) {}
   ~B210Broadcast(){ if (nr_b210_forget_radio) nr_b210_forget_radio(this); stop(); }
   void stop(){ stopping.store(true); if(worker.joinable())worker.join(); }
   bool acquiring() const {
@@ -443,6 +459,7 @@ if (sent == n && n) time_source.receive_after_rar(target);
     if(keys[key])return true;
     auto [it,inserted]=calendar.emplace(tick%cycle,Burst{tag,std::vector<int32_t>(iq,iq+n)});
     if(!inserted){std::cerr<<"B210 BCCH slot collision"<<std::endl;disabled=true;return false;}
+    if (pack8) it->second.cache.build(it->second.iq.data(), it->second.iq.size());
     keys[key]=true;
     ssb+=!!(tag&1); sib+=!!(tag&2);
     if(calendar.size()<=6 || calendar.size()%128==0)

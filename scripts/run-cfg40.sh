@@ -75,6 +75,10 @@ start() {
   if [ "${K3_START_CORE:-1}" = 1 ]; then "$CN_SCRIPT" start; fi
   write_config
   . "$ROOT/scripts/b210-window.sh"
+  # Preserve the cachefix SC16 transport and broadcast timing on the non-RVV guest.
+  export OAI_B210_TX_SC8="${OAI_B210_TX_SC8:-0}"
+  export OAI_B210_BCCH_PRIO="${OAI_B210_BCCH_PRIO:-0}"
+  export OAI_B210_BCCH_LEAD_US="${OAI_B210_BCCH_LEAD_US:-12500}"
   sed -i '/pusch_TargetSNRx10/s/$/ pusch_FailureThres = 40;/' "$RUNTIME"
   grep -q 'pusch_FailureThres = 40;' "$RUNTIME" || die 'missing MAC setting'
   set --
